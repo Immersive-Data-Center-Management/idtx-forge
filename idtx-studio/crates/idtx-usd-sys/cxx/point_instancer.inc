@@ -188,6 +188,7 @@ PointInstancerInspectionRaw inspect_point_instancer(
 #ifdef IDTX_AUTHORING
 void update_point_instancer(StageHandle& handle, rust::Str path,
                            const PointInstancerUpdateRaw& a, bool mask_only, bool session_layer) {
+    handle.impl_->require_local_path(to_std(path));
     handle.impl_->access([&] {
         const SdfPath prim_path(to_std(path));
         const auto& stage = handle.impl_->stage;

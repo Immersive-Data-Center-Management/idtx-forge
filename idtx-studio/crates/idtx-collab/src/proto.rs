@@ -459,6 +459,8 @@ pub enum AttributeFailureReason {
     SessionClosing = 11,
     PropertyKindMismatch = 12,
     RequestTooLarge = 13,
+    PermissionDenied = 14,
+    ContentPolicy = 15,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]

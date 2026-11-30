@@ -2788,6 +2788,25 @@ struct StageHandle::Impl {
         catch (...) { guard.unlock(); throw; }
     }
     UsdStageRefPtr stage;
+    // Host-owned lifecycle state, never sourced from authored USD metadata.
+    std::set<SdfPath> embedded_mounts;
+    bool embedded_intersects(const SdfPath& path) const {
+        for (const auto& mount : embedded_mounts)
+            if (path.HasPrefix(mount) || mount.HasPrefix(path)) return true;
+        return false;
+    }
+    void require_local_path(const std::string& text) const {
+        access([&] {
+            if (embedded_intersects(SdfPath(text).GetPrimPath()))
+                throw std::runtime_error("local mutation cannot modify an embedded mount, its ancestors or shared content");
+        });
+    }
+    void require_no_embedded_mount() const {
+        access([&] {
+            if (!embedded_mounts.empty())
+                throw std::runtime_error("detach the embedded session before replacing workspace layers");
+        });
+    }
     mutable std::map<SdfPath, SdfPathVector> point_prototypes_by_instancer;
     mutable std::set<SdfPath> point_prototype_roots;
     mutable bool point_prototype_cache_initialized = false;
@@ -3799,6 +3818,110 @@ PackageResultRaw package_stage_localize_keeping_remote(
 
 #include "runtime_asset_copy.inc"
 
+std::unique_ptr<StageHandle> clone_private_stage(const StageHandle& source) {
+    auto result = std::make_unique<StageHandle>();
+    source.impl_->access([&] {
+        // Flatten resolves asset paths against their source layers and includes
+        // session opinions. Keep the anonymous layer alive through this handle.
+        auto layer = source.impl_->stage->Flatten();
+        if (!layer) throw std::runtime_error("could not flatten collaboration base");
+        result->impl_->stage = UsdStage::Open(layer);
+        if (!result->impl_->stage) throw std::runtime_error("could not open private replica");
+        result->impl_->observer = std::make_unique<Observer>();
+        result->impl_->observer_key = TfNotice::Register(
+            TfCreateWeakPtr(result->impl_->observer.get()), &Observer::changed, result->impl_->stage);
+    });
+    return result;
+}
+
+void set_session_active(StageHandle& handle, rust::Str path, bool active) {
+    handle.impl_->require_local_path(to_std(path));
+    handle.impl_->access([&] {
+        const auto stage = handle.impl_->stage;
+        const auto prim = stage->GetPrimAtPath(SdfPath(to_std(path)));
+        if (!prim) throw std::runtime_error("active-state target does not exist");
+        UsdEditContext edit(stage, stage->GetSessionLayer());
+        if (!prim.SetActive(active)) throw std::runtime_error("could not author active state");
+    });
+}
+
+void set_embedded_payload(StageHandle& handle, rust::Str mount, rust::Str layer, rust::Str root) {
+    handle.impl_->access([&] {
+        auto stage = handle.impl_->stage;
+        const SdfPath path(to_std(mount));
+        const auto prim = stage->GetPrimAtPath(path);
+        if (!path.IsAbsoluteRootOrPrimPath() || path.IsAbsoluteRootPath() || !prim || !prim.IsActive())
+            throw std::runtime_error("embedded mount must be an existing active prim");
+        const std::string asset = to_std(layer);
+        if (asset.empty()) {
+            if (handle.impl_->embedded_mounts.count(path) == 0)
+                throw std::runtime_error("only the host may remove an active embedded payload");
+            {
+                UsdEditContext edit(stage, stage->GetSessionLayer());
+                prim.GetPayloads().ClearPayloads();
+            }
+            handle.impl_->embedded_mounts.erase(path);
+            return;
+        }
+        if (!handle.impl_->embedded_mounts.empty())
+            throw std::runtime_error("only one embedded mount is currently supported");
+        if (!prim.GetAllChildren().empty() || prim.HasAuthoredPayloads() || prim.HasAuthoredReferences())
+            throw std::runtime_error("embedded mount must be an empty holder without composition arcs");
+        const SdfPath source_root(to_std(root));
+        auto replica = SdfLayer::Find(asset);
+        if (!replica || !replica->IsAnonymous() || !source_root.IsPrimPath() || !source_root.IsAbsolutePath())
+            throw std::runtime_error("embedded payload requires a retained private replica and absolute root");
+        // Animated or simulated placement would let a native subsystem move the
+        // authority boundary without an explicit transform-edit call.
+        for (auto ancestor = prim; ancestor && !ancestor.IsPseudoRoot(); ancestor = ancestor.GetParent()) {
+            for (const auto& attr : ancestor.GetAttributes()) {
+                const auto name = attr.GetName().GetString();
+                if ((name.rfind("xformOp", 0) == 0 || name == "visibility")
+                    && (attr.ValueMightBeTimeVarying() || attr.HasAuthoredConnections()))
+                    throw std::runtime_error("embedded mount placement must not be animated");
+            }
+            for (const auto& schema : ancestor.GetAppliedSchemas())
+                if (schema == TfToken("PhysicsRigidBodyAPI"))
+                    throw std::runtime_error("embedded mount placement must not be simulated");
+        }
+        // Remote scene data must not install local executables, input/camera
+        // ownership or simulation. This check precedes payload composition.
+        const auto replica_stage = UsdStage::Open(replica);
+        const auto replica_root = replica_stage ? replica_stage->GetPrimAtPath(source_root) : UsdPrim();
+        if (!replica_root) throw std::runtime_error("embedded replica root is missing");
+        for (const auto& item : UsdPrimRange::AllPrims(replica_root)) {
+            const auto type = item.GetTypeName().GetString();
+            if (type.rfind("Compute_", 0) == 0 || type.rfind("Idtx", 0) == 0 || type == "Camera" || type == "PhysicsScene")
+                throw std::runtime_error("embedded content contains a non-data runtime prim type");
+            for (const auto& schema : item.GetAppliedSchemas())
+                if (schema == TfToken("PhysicsRigidBodyAPI"))
+                    throw std::runtime_error("embedded content cannot activate local rigid-body simulation");
+            for (const auto& property : item.GetAuthoredProperties()) {
+                const auto name = property.GetName().GetString();
+                for (const char* prefix : {"idtx:behavior", "idtx:player", "idtx:input", "idtx:camera", "idtx:animation", "idtx:level", "idtx:spawn"})
+                    if (name.rfind(prefix, 0) == 0)
+                        throw std::runtime_error("embedded content contains local executable/player metadata");
+            }
+        }
+        handle.impl_->embedded_mounts.insert(path);
+        bool installed = false;
+        {
+            UsdEditContext edit(stage, stage->GetSessionLayer());
+            installed = prim.GetPayloads().AddPayload(SdfPayload(asset, source_root));
+        }
+        if (!installed) {
+            handle.impl_->embedded_mounts.erase(path);
+            throw std::runtime_error("could not install embedded payload");
+        }
+        try { stage->Load(path); }
+        catch (...) {
+            { UsdEditContext edit(stage, stage->GetSessionLayer()); prim.GetPayloads().ClearPayloads(); }
+            handle.impl_->embedded_mounts.erase(path);
+            throw;
+        }
+    });
+}
+
 std::unique_ptr<StageHandle> open_stage(rust::Str path, bool load_payloads) {
     // Construct the handle before taking the lifecycle lock so that, on platforms
     // where unwinding runs destructors, the lock (taken inside the helper) is released
@@ -4159,6 +4282,7 @@ bool curve_scene_complete(const StageHandle& handle) {
 
 #ifdef IDTX_AUTHORING
 rust::String bake_curve_placements(StageHandle& handle, const CurveBakeRaw& bake) {
+    handle.impl_->require_local_path(to_std(bake.owner));
     return with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         const auto stage = handle.impl_->stage;
         const auto root = stage->GetRootLayer();
@@ -6550,6 +6674,7 @@ rust::Vec<double> get_transform_matrix(const StageHandle& handle, rust::Str path
 
 void set_session_variant(StageHandle& handle, rust::Str path, rust::Str set_name,
                          rust::Str selection) {
+    handle.impl_->require_local_path(to_std(path));
     handle.impl_->access([&] {
     const UsdPrim prim = handle.impl_->stage->GetPrimAtPath(SdfPath(to_std(path)));
     if (!prim) {
@@ -6589,6 +6714,7 @@ VariantOpinionRaw session_variant_opinion(const StageHandle& handle, rust::Str p
 }
 
 void restore_session_variant_opinion(StageHandle& handle, rust::Str path, rust::Str set_name, bool authored, rust::Str value) {
+    handle.impl_->require_local_path(to_std(path));
     handle.impl_->access([&] {
         const auto stage = handle.impl_->stage;
         const auto prim = stage->GetPrimAtPath(SdfPath(to_std(path)));
@@ -7724,6 +7850,7 @@ static bool set_xformop_vec3(const UsdGeomXformOp& op,
 // then unlocks. The lambda body is defined inside this friend function so it keeps
 // access to the private StageHandle::impl_; it is intentionally not re-indented.
 void apply_matrix_transform(StageHandle& handle, rust::Str path, rust::Slice<const double> values) {
+    handle.impl_->require_local_path(to_std(path));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         if (values.size() != 16) throw std::runtime_error("matrix edit requires 16 components");
         GfMatrix4d matrix(1.0);
@@ -7797,6 +7924,7 @@ void apply_transform_edit(StageHandle& handle, rust::Str path,
                           rust::Slice<const double> translate,
                           rust::Slice<const double> rotate_xyz,
                           rust::Slice<const double> scale) {
+    handle.impl_->require_local_path(to_std(path));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     if (translate.size() != 3 || rotate_xyz.size() != 3 || scale.size() != 3) {
         throw std::runtime_error("transform edit values must have three components");
@@ -8110,6 +8238,7 @@ void apply_transform_edit(StageHandle& handle, rust::Str path,
 // under USD's row-vector convention. See the safe wrapper for the derivation.
 void author_session_transform(StageHandle& handle, rust::Str path,
                               rust::Slice<const double> matrix) {
+    handle.impl_->require_local_path(to_std(path));
     if (matrix.size() != 16) {
         throw std::runtime_error("session transform matrix must have 16 components");
     }
@@ -8235,6 +8364,7 @@ void author_session_transform(StageHandle& handle, rust::Str path,
 void author_session_transforms(StageHandle& handle,
                                rust::Slice<const rust::String> paths,
                                rust::Slice<const double> matrices) {
+    for (const auto& path : paths) handle.impl_->require_local_path(to_std(path));
     const std::size_t n = paths.size();
     if (matrices.size() != n * 16) {
         throw std::runtime_error(
@@ -8364,6 +8494,7 @@ void author_session_transforms(StageHandle& handle,
 
 void author_session_visibility(StageHandle& handle, rust::Str path,
                                bool visible) {
+    handle.impl_->require_local_path(to_std(path));
     const SdfPath prim_path(to_std(path));
     if (!prim_path.IsAbsolutePath() || !prim_path.IsPrimPath()) {
         throw std::runtime_error(
@@ -8427,6 +8558,7 @@ void author_session_visibility(StageHandle& handle, rust::Str path,
 // so they never dirty the saved assembly. The new PrimId is minted Rust-side on
 // the next topology projection — this shim only authors the spec.
 void define_session_prim(StageHandle& handle, rust::Str path, rust::Str type_name) {
+    handle.impl_->require_local_path(to_std(path));
     const SdfPath prim_path(to_std(path));
     if (!prim_path.IsAbsolutePath() || !prim_path.IsPrimPath()) {
         throw std::runtime_error("session define target must be an absolute prim path");
@@ -8473,6 +8605,7 @@ void define_session_prim(StageHandle& handle, rust::Str path, rust::Str type_nam
 }
 
 void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str asset_text, rust::Str target_text, rust::Slice<const double> matrix, rust::Str context_text, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources) {
+    handle.impl_->require_local_path(to_std(path_text));
     handle.impl_->access([&] {
         const SdfPath path(to_std(path_text));
         const SdfPath target(to_std(target_text));
@@ -8560,6 +8693,7 @@ void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str
 }
 
 void erase_session_prim(StageHandle& handle, rust::Str path_text) {
+    handle.impl_->require_local_path(to_std(path_text));
     handle.impl_->access([&] {
         const SdfPath path(to_std(path_text));
         if (!path.IsAbsolutePath() || !path.IsPrimPath() || path.IsAbsoluteRootPath())
@@ -8583,6 +8717,7 @@ void erase_session_prim(StageHandle& handle, rust::Str path_text) {
 }
 
 void mutate_session_prim(StageHandle& handle, rust::Str path_text, rust::Str type_name, bool remove) {
+    handle.impl_->require_local_path(to_std(path_text));
     handle.impl_->access([&] {
         const SdfPath path(to_std(path_text));
         if (!path.IsAbsolutePath() || !path.IsPrimPath() || path.IsAbsoluteRootPath())
@@ -8627,6 +8762,7 @@ void mutate_session_prim(StageHandle& handle, rust::Str path_text, rust::Str typ
 // `author_session_transform`.
 void author_session_property(StageHandle& handle, rust::Str path, rust::Str attr,
                              rust::Str kind, rust::Str value) {
+    handle.impl_->require_local_path(to_std(path));
     const SdfPath prim_path(to_std(path));
     if (!prim_path.IsAbsolutePath() || !prim_path.IsPrimPath()) {
         throw std::runtime_error(
@@ -8845,6 +8981,7 @@ VariantLayerStateRaw variant_layer_state(const StageHandle& handle,
 void set_variant_layer_state(StageHandle& handle, rust::Str path,
                              rust::Str set_name, rust::Str root_selection,
                              rust::Str session_selection) {
+    handle.impl_->require_local_path(to_std(path));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const SdfPath prim_path(to_std(path));
     const UsdPrim prim = handle.impl_->stage->GetPrimAtPath(prim_path);
@@ -8881,6 +9018,7 @@ void set_variant_layer_state(StageHandle& handle, rust::Str path,
 
 void manifest_variant(StageHandle& handle, rust::Str path, rust::Str set_name,
                       rust::Str selection) {
+    handle.impl_->require_local_path(to_std(path));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const SdfPath prim_path(to_std(path));
     const UsdPrim prim = handle.impl_->stage->GetPrimAtPath(prim_path);
@@ -8913,6 +9051,7 @@ void manifest_variant(StageHandle& handle, rust::Str path, rust::Str set_name,
 
 void manifest_variants(StageHandle& handle,
                        rust::Slice<const VariantSelectionEditRaw> edits) {
+    for (const auto& edit : edits) handle.impl_->require_local_path(to_std(edit.path));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     struct Validated {
         SdfPath path;
@@ -8957,6 +9096,7 @@ void manifest_variants(StageHandle& handle,
 
 void set_variant_layer_states(StageHandle& handle,
                               rust::Slice<const VariantLayerEditRaw> edits) {
+    for (const auto& edit : edits) handle.impl_->require_local_path(to_std(edit.path));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     struct Validated {
         SdfPath path;
@@ -9016,6 +9156,7 @@ rust::String root_layer_text(const StageHandle& handle) {
 }
 
 void replace_root_layer_text(StageHandle& handle, rust::Str source_text) {
+    handle.impl_->require_no_embedded_mount();
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string source = to_std(source_text);
     if (source.empty()) {
@@ -9086,6 +9227,7 @@ VtValue merge_opinion(const VtValue& expected, const VtValue& desired, const VtV
 }
 
 void apply_root_layer_delta(StageHandle& handle, rust::Str expected_text, rust::Str desired_text) {
+    handle.impl_->require_no_embedded_mount();
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         const auto expected = SdfLayer::CreateAnonymous(".usda");
         const auto desired = SdfLayer::CreateAnonymous(".usda");
@@ -9158,6 +9300,7 @@ void discard_pending_changes(StageHandle& handle) {
 
 void set_root_stage_kind(StageHandle& handle, rust::Str stage_kind_text,
                          rust::Str display_name_text) {
+    handle.impl_->require_no_embedded_mount();
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string stage_kind = to_std(stage_kind_text);
     if (stage_kind.empty()) {
@@ -9223,6 +9366,7 @@ rust::String root_transform_text(const StageHandle& handle, rust::Str path_text)
 }
 
 void replace_root_prim_text(StageHandle& handle, rust::Str path_text, rust::Str source_text) {
+    handle.impl_->require_local_path(to_std(path_text));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         const SdfPath path(to_std(path_text));
         if (!path.IsAbsolutePath() || !path.IsPrimPath() || path.IsAbsoluteRootPath())
@@ -9249,6 +9393,7 @@ void replace_root_prim_text(StageHandle& handle, rust::Str path_text, rust::Str 
 // and rolls it back if composition, attributes or placement subsequently fail.
 void reconcile_root_prim(StageHandle& handle, rust::Str path_text, rust::Str type_text,
                          rust::Str asset_text, bool payload) {
+    handle.impl_->require_local_path(to_std(path_text));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         const SdfPath path(to_std(path_text));
         const auto type = to_std(type_text);
@@ -9373,6 +9518,7 @@ SyncAttributeRaw read_sync_attribute(const StageHandle& handle, rust::Str path_t
 
 void apply_sync_attributes(StageHandle& handle, rust::Str path_text,
                            rust::Slice<const SyncAttributeRaw> attributes) {
+    handle.impl_->require_local_path(to_std(path_text));
     if (attributes.empty()) return;
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         const SdfPath path(to_std(path_text));
@@ -9538,6 +9684,7 @@ rust::String root_property_text(const StageHandle& handle, rust::Str path_text,
 
 void replace_root_property_text(StageHandle& handle, rust::Str path_text,
                                 rust::Str property_text, rust::Str source_text) {
+    handle.impl_->require_local_path(to_std(path_text));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const SdfPath prim_path(to_std(path_text));
     const TfToken property_name(to_std(property_text));
@@ -9743,8 +9890,20 @@ static bool apply_property_value(const UsdPrim& prim, const std::string& kind,
 void apply_structural_edit(StageHandle& handle, rust::Str kind_text,
                            rust::Str path_text, rust::Str destination_text,
                            rust::Str type_name_text, rust::Str asset_path_text) {
-    with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string kind = to_std(kind_text);
+    if (kind == "add-sublayer" || kind == "remove-sublayer") {
+        // Layer-stack edits have no prim path. Protect the whole composition.
+        handle.impl_->require_no_embedded_mount();
+    } else {
+        handle.impl_->require_local_path(to_std(path_text));
+        // Only namespace edits mutate a destination in this workspace. Other
+        // operations reuse this slot for a property/schema name or an asset
+        // source path. In particular, idtx:playerRole is a token, not SdfPath.
+        if (kind == "rename" || kind == "reparent") {
+            handle.impl_->require_local_path(to_std(destination_text));
+        }
+    }
+    with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string path_string = to_std(path_text);
     const std::string destination_string = to_std(destination_text);
     const std::string type_name = to_std(type_name_text);
@@ -10096,6 +10255,7 @@ void author_targeted_property(StageHandle& handle, rust::Str path_text,
                               rust::Str edit_target_text, rust::Str set_name_text,
                               rust::Str variant_name_text, rust::Str kind_text,
                               rust::Str property_text, rust::Str value_text) {
+    handle.impl_->require_local_path(to_std(path_text));
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string edit_target = to_std(edit_target_text);
     const std::string kind = to_std(kind_text);
@@ -10228,6 +10388,7 @@ void author_targeted_property(StageHandle& handle, rust::Str path_text,
 void apply_layer_edit(StageHandle& handle, rust::Str kind_text,
                       rust::Str identifier_text, rust::Str parent_text,
                       std::int32_t direction) {
+    handle.impl_->require_no_embedded_mount();
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string kind = to_std(kind_text);
     const std::string identifier = to_std(identifier_text);
@@ -10499,6 +10660,7 @@ PersistenceResultRaw export_root_layer(const StageHandle& handle,
 
 PersistenceResultRaw export_flattened_stage(const StageHandle& handle,
                                             rust::Str destination, bool add_source_file_comment) {
+    handle.impl_->require_no_embedded_mount();
     return handle.impl_->access([&] {
     const SdfLayerRefPtr flattened = handle.impl_->stage->Flatten(add_source_file_comment);
     if (!flattened) {
@@ -10753,6 +10915,7 @@ StageBehaviorResolvedRaw stage_behavior_resolved_for_prim(
 }
 
 void set_payload_loaded(StageHandle& handle, rust::Str path, bool loaded) {
+    handle.impl_->require_local_path(to_std(path));
     handle.impl_->access([&] {
     const UsdPrim prim =
         handle.impl_->stage->GetPrimAtPath(SdfPath(to_std(path)));
@@ -11005,6 +11168,7 @@ void register_plugin_path(rust::Str path) {
 }
 
 void reload_layer(StageHandle& handle, rust::Str layer_path) {
+    handle.impl_->require_no_embedded_mount();
     (void)handle;
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
     const std::string path_str = to_std(layer_path);
@@ -11675,6 +11839,7 @@ rust::Vec<RelationshipBindingRaw> relationship_bindings(const StageHandle& handl
 
 #ifdef IDTX_AUTHORING
 void set_relationship_targets(StageHandle& handle, rust::Str path_text, rust::Str name_text, rust::Slice<const rust::String> target_texts) {
+    handle.impl_->require_local_path(to_std(path_text));
     handle.impl_->access([&] {
         const SdfPath path(to_std(path_text));
         const std::string name = to_std(name_text);

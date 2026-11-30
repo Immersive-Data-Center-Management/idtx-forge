@@ -216,6 +216,8 @@ pub enum ErrorCode {
     ReadOnly = 5,
     /// An argument was malformed (bad pointer, out-of-range, …).
     InvalidArgument = 6,
+    /// The host/build does not implement this optional operation.
+    Unsupported = 7,
 }
 
 impl ErrorCode {
@@ -237,6 +239,7 @@ impl ErrorCode {
             3 => Self::TypeMismatch,
             4 => Self::CapabilityDenied,
             5 => Self::ReadOnly,
+            7 => Self::Unsupported,
             _ => Self::InvalidArgument,
         }
     }
@@ -247,6 +250,25 @@ impl ErrorCode {
         matches!(self, Self::Ok)
     }
 }
+
+/// Maximum encoded lifecycle request and result sizes. These are separate from
+/// HTTP/WebSocket message limits and apply before any guest memory is copied.
+pub const MAX_MULTIPLAYER_REQUEST_BYTES: usize = 8192;
+pub const MAX_MULTIPLAYER_RESULT_BYTES: usize = 64 * 1024;
+pub const MAX_MULTIPLAYER_REQUESTS: usize = 16;
+
+/// Poll metadata for the additive multiplayer imports (ABI 3). `state` is 0
+/// while pending, 1 on success, and 2 on failure. A terminal result is consumed
+/// only after both metadata and the complete body fit in guest memory.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct MultiplayerResult {
+    pub state: u32,
+    pub error: u32,
+    pub body_len: u32,
+    pub reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<MultiplayerResult>() == 16);
 
 // ---------------------------------------------------------------------------
 // Deferred reference spawning (additive ABI 3 imports and new POD)

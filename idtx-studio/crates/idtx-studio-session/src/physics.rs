@@ -571,7 +571,12 @@ fn build_body_entry(
         )
     };
 
-    let kind = if has_rb {
+    let protected = hydrator.world().get_resource::<idtx_behavior::domains::ProtectedDomains>()
+        .is_some_and(|domains| domains.blocks_mutation(&body_path));
+    let kind = if protected {
+        // Shared content may collide, but local physics cannot become its writer.
+        BodyKind::Static
+    } else if has_rb {
         let kinematic =
             read_bool(service, body_prim, ATTR_PHYSICS_KINEMATIC_ENABLED).unwrap_or(false);
         classify(rigid_body_state(service, body_prim), kinematic, body_animated)

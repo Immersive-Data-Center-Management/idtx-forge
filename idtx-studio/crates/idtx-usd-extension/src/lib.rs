@@ -221,7 +221,7 @@ pub const BEHAVIOR_SCOPE_TOKENS: [&str; 2] = ["entity", "stage"];
 /// Allowed capability tokens for [`ATTR_BEHAVIOR_CAPABILITIES`], in
 /// `allowedTokens` order. Spellings must match the host `KNOWN_CAPABILITIES`
 /// (`idtx_behavior::manifest`).
-pub const BEHAVIOR_CAPABILITY_TOKENS: [&str; 13] = [
+pub const BEHAVIOR_CAPABILITY_TOKENS: [&str; 14] = [
     "input",
     "scene_query",
     "xform_write",
@@ -235,6 +235,7 @@ pub const BEHAVIOR_CAPABILITY_TOKENS: [&str; 13] = [
     "net",
     "widget",
     "level_control",
+    "multiplayer",
 ];
 /// Allowed input-kind tokens used in the `"<action>:<kind>"` encoding of
 /// [`ATTR_BEHAVIOR_INPUTS`]. Must match `idtx_behavior::manifest::InputKind`
@@ -538,7 +539,10 @@ pub const WIDGET_SCHEMAS: [&str; 11] = [
 pub const WIDGET_NS: &str = "idtx:widget";
 
 // Panel (`IdtxWidgetPanel`) attributes.
-/// `float2` — physical panel size `(width, height)` in world units.
+/// `float2` — panel size `(width, height)` in world units, or rectangular button
+/// size normalized to the owning panel's full dimensions. On buttons, positive
+/// finite components override automatic size per axis; other values keep it.
+/// Button default `(0, 0)` preserves automatic layout; radial sectors ignore it.
 pub const ATTR_WIDGET_SIZE: &str = "idtx:widget:size";
 /// `int2` — offscreen rasterization size in pixels; default `(512, 512)`.
 pub const ATTR_WIDGET_RESOLUTION: &str = "idtx:widget:resolution";
@@ -1333,6 +1337,7 @@ mod tests {
                 "net",
                 "widget",
                 "level_control",
+                "multiplayer",
             ]
         );
         assert_eq!(BEHAVIOR_INPUT_KIND_TOKENS, ["button", "axis", "axis2"]);

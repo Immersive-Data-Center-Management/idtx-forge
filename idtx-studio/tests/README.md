@@ -11,6 +11,53 @@ Never generate files inside the checked-in fixture tree. `cargo xtask gen-heavy`
 writes persistent output to `target/generated-usd/`; performance reports go to
 `tests/renders/`.
 
+## Embedded multiplayer protocol checks
+
+The collaboration tests do not require OpenUSD or a GPU:
+
+```sh
+cargo test -p idtx-collab
+```
+
+`runtime_presence` checks the real WebSocket boundary, snapshot application,
+independent presence traffic, and the runtime network policy. For an enhanced
+Core server, supply `IDTX_TEST_SERVER_URL`, `IDTX_TEST_SERVER_USERNAME`, and
+`IDTX_TEST_SERVER_PASSWORD` only through the test process environment:
+
+```sh
+cargo test -p idtx-collab --test embedded_core_compatibility authenticated_core_catalog_contract -- --ignored
+```
+
+That test authenticates and reads the protocol, eligible stages, and sessions.
+The separate `runtime_memberships_relay_presence_without_scene_edits_and_edit_mode_denies_presence`
+test creates a disposable managed stage and ephemeral sessions, verifies two
+distinct same-account participants, shared creation and transforms, late-join
+content and presence, and server-enforced edit-mode presence rejection. It also
+exercises shared creation in edit mode without presence. It tears down its own
+sessions on failure or success. Core
+currently has no stage-delete API: the empty named test stage remains. Run that
+test only after accepting this residue, with `IDTX_TEST_ALLOW_STAGE_RETENTION=yes`;
+it prints the exact stage ID and file for the server administrator. Test sources
+contain no credentials and never select a developer's working stage.
+Set `IDTX_TEST_STAGE_KEY` to a fixed unique value when retrying a live run; Core
+then reuses the exact same stage through its stage-creation idempotency contract.
+Use `--test-threads=1` when running both ignored tests, since they intentionally
+exercise login/logout against the same process-scoped credential origin.
+
+For the native end-to-end check, also set IDTX_TEST_STAGE_ID to an existing
+disposable eligible stage. With OpenUSD and its runtime libraries configured,
+the following test drives two GPU-backed local workspaces through real WASM
+requests, cancellation, private payload mounting, shared creation/transform
+projection, and leave. It creates and removes only an ephemeral session:
+
+~~~sh
+cargo test -p idtx-studio-session --features authoring,remote,physics --lib multiplayer::tests::real_core_two_workspaces_join_edit_converge_and_leave -- --exact --ignored --nocapture --test-threads=1
+cargo test -p idtx-usd --features authoring --test embedded_multiplayer
+~~~
+
+The [desktop example README](../examples/idtx-conductor/README.md) describes
+building its WASM behaviors and manually checking the packaged login/travel UI.
+
 ## Relocation regression checks
 
 From the `idtx-studio` workspace, with OpenUSD 26.11.1 configured via

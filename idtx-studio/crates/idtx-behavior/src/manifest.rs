@@ -167,6 +167,9 @@ pub struct Capabilities {
     /// the request; the session surfaces it and the runtime driver performs the
     /// swap (never from inside the host import). Opt-in — withheld by default.
     pub level_control: bool,
+    /// Core discovery/session lifecycle. Network policy and Core permissions
+    /// are enforced separately; this grants no generic shared-stage writes.
+    pub multiplayer: bool,
 }
 
 impl Capabilities {
@@ -187,6 +190,7 @@ impl Capabilities {
             net: true,
             widget: true,
             level_control: true,
+            multiplayer: true,
         }
     }
 
@@ -216,6 +220,7 @@ impl Capabilities {
                 "net" => caps.net = true,
                 "widget" => caps.widget = true,
                 "level_control" => caps.level_control = true,
+                "multiplayer" => caps.multiplayer = true,
                 _ => {}
             }
         }
@@ -241,6 +246,7 @@ impl Capabilities {
             (self.net, "net"),
             (self.widget, "widget"),
             (self.level_control, "level_control"),
+            (self.multiplayer, "multiplayer"),
         ];
         flags
             .into_iter()
@@ -266,6 +272,7 @@ impl Capabilities {
             "net" => self.net = granted,
             "widget" => self.widget = granted,
             "level_control" => self.level_control = granted,
+            "multiplayer" => self.multiplayer = granted,
             _ => {}
         }
     }
@@ -287,6 +294,7 @@ impl Capabilities {
             net: self.net && !other.net,
             widget: self.widget && !other.widget,
             level_control: self.level_control && !other.level_control,
+            multiplayer: self.multiplayer && !other.multiplayer,
         }
     }
 
@@ -317,6 +325,7 @@ pub fn capability_label(token: &str) -> &str {
         "net" => "net (HTTP egress, allowlist-gated)",
         "widget" => "widget (panel interaction handler)",
         "level_control" => "level_control (request level transition)",
+        "multiplayer" => "multiplayer (Core session lifecycle)",
         other => other,
     }
 }
@@ -391,6 +400,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "net",
     "widget",
     "level_control",
+    "multiplayer",
 ];
 
 impl BehaviorManifest {
@@ -418,6 +428,7 @@ impl BehaviorManifest {
                 "net" => caps.net = *granted,
                 "widget" => caps.widget = *granted,
                 "level_control" => caps.level_control = *granted,
+                "multiplayer" => caps.multiplayer = *granted,
                 _ => unreachable!("guarded by KNOWN_CAPABILITIES above"),
             }
         }

@@ -22,7 +22,7 @@ pub(crate) fn stop(control: &Control) {
     if let Ok(socket) = control.lock() && let Some(socket) = &*socket { let _ = socket.shutdown(Shutdown::Both); }
 }
 
-pub(crate) fn connect(url: &str, token: &str, control: &Control) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, CollabError> {
+pub(crate) fn connect_policy(url: &str, token: &str, control: &Control, policy: Option<&idtx_net_guard::NetworkPolicy>) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, CollabError> {
     let fail = || CollabError::WebSocket("WebSocket connection failed or timed out".into());
     let uri: tungstenite::http::Uri = url.parse().map_err(|_| fail())?;
     let scheme = uri.scheme_str().ok_or_else(fail)?;
@@ -30,7 +30,17 @@ pub(crate) fn connect(url: &str, token: &str, control: &Control) -> Result<WebSo
     let host = uri.host().ok_or_else(fail)?.trim_matches(['[', ']']);
     let port = uri.port_u16().unwrap_or(if scheme == "wss" { 443 } else { 80 });
     let deadline = Instant::now() + Duration::from_secs(5);
-    let addresses = idtx_net_guard::dns::resolve(host, port, Duration::from_secs(5)).map_err(|_| fail())?;
+    let addresses = if let Some(policy) = policy {
+        let http_url = if let Some(rest) = url.strip_prefix("wss://") { format!("https://{rest}") }
+            else if let Some(rest) = url.strip_prefix("ws://") { format!("http://{rest}") }
+            else { return Err(fail()); };
+        // Connect to exactly these validated addresses, retaining the original
+        // host for TLS and HTTP upgrade. No second DNS lookup can rebind it.
+        idtx_net_guard::validate_endpoint(&http_url, policy)
+            .map_err(|error| CollabError::NetworkPolicy(error.to_string()))?.addresses().to_vec()
+    } else {
+        idtx_net_guard::dns::resolve(host, port, Duration::from_secs(5)).map_err(|_| fail())?
+    };
     let mut connected = None;
     for address in addresses {
         let remaining = deadline.saturating_duration_since(Instant::now());

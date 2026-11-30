@@ -15,6 +15,7 @@ workspace = true
 metrics = []
 
 [dependencies]
+glam.workspace = true
 idtx-auth.workspace = true
 idtx-net-guard = { workspace = true, features = ["client"] }
 prost.workspace = true

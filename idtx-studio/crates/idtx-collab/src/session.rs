@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::CollabError;
 
@@ -36,9 +36,15 @@ pub struct SessionListItem {
     pub mode: String,
     pub client_count: i64,
     pub created_at: i64,
+    // Embedded sessions deliberately withhold their socket URL until admission.
+    #[serde(default, deserialize_with = "null_string")]
     pub ws_url: String,
     #[serde(default)]
     pub protocol: String,
+}
+
+fn null_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Wrapper for the `GET /api/v1/sessions` response envelope.
@@ -74,11 +80,10 @@ pub fn list_sessions(base_url: &str, token: &str) -> Result<Vec<SessionListItem>
 
 /// How the server should treat the new session.
 ///
-/// The backend recognizes four modes. idtx-studio only ever *selects* the two
-/// `*_edit` modes (it is an authoring tool); the `*_runtime` variants exist so
-/// the enum matches the wire contract and are reserved for a future
-/// idtx-runtime integration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The server stores the selected mode for the lifetime of the session.
+/// Embedded clients negotiate it explicitly on both creation and admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionMode {
     #[default]
     SingleEdit,
@@ -88,6 +93,10 @@ pub enum SessionMode {
 }
 
 impl SessionMode {
+    #[must_use]
+    pub fn is_collaborative(self) -> bool {
+        matches!(self, Self::CollaborativeEdit | Self::CollaborativeRuntime)
+    }
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {

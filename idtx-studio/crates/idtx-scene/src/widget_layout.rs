@@ -310,8 +310,8 @@ impl ComputedWidgetElement {
     }
 }
 
-/// Compatibility layout for old rectangle-only assets. Kept byte-for-byte in
-/// its rounding/spacing rules; radial assets opt into the retained hierarchy.
+/// Compatibility layout for rectangle-only assets. Automatic sizing preserves
+/// the existing rounding/spacing rules; radial assets use the retained hierarchy.
 pub fn widget_element_rects(
     resolution: [u32; 2],
     elements: &[WidgetElement],
@@ -371,13 +371,12 @@ pub fn widget_element_rects(
                     (y0 + slot.saturating_sub(gap).max(2)).min(h.saturating_sub(pad)),
                 )
             };
-            WidgetElementRect {
-                index: *index,
-                x0,
-                y0,
-                x1,
-                y1,
-            }
+            apply_button_size(
+                WidgetElementRect { index: *index, x0, y0, x1, y1 },
+                el,
+                resolution,
+                WidgetElementRect { index: 0, x0: 0, y0: 0, x1: w, y1: h },
+            )
         })
         .collect()
 }
@@ -531,6 +530,7 @@ pub fn compute_widget_layout(
             if el.kind == WidgetElementKind::Container {
                 pending.push((&el.path, el.layout, el.radial, r));
             } else {
+                let r = apply_button_size(r, el, resolution, bounds);
                 out.push(ComputedWidgetElement {
                     index,
                     shape: WidgetShape::Rect(r),
@@ -548,6 +548,39 @@ pub fn compute_widget_layout(
             .then_with(|| elements[a.index].path.cmp(&elements[b.index].path))
     });
     out
+}
+
+/// Override rectangular button extents at the layout/position origin. Dimensions
+/// are panel-relative even in nested containers, so raster quality scaling never
+/// changes their apparent size. Clip to the containing surface, not the automatic
+/// slot; authored buttons may overlap, with the usual paint order deciding hits.
+fn apply_button_size(
+    mut rect: WidgetElementRect,
+    element: &WidgetElement,
+    resolution: [u32; 2],
+    bounds: WidgetElementRect,
+) -> WidgetElementRect {
+    if element.kind != WidgetElementKind::Button {
+        return rect;
+    }
+    let Some(size) = element.size else {
+        return rect;
+    };
+    if size[0].is_finite() && size[0] > 0.0 {
+        let width = (size[0].min(1.0) * resolution[0].max(1) as f32).round() as usize;
+        rect.x0 = element.position.map_or(rect.x0, |p| {
+            bounds.x0 + (p[0].clamp(0.0, 1.0) * (bounds.x1 - bounds.x0) as f32) as usize
+        }).min(bounds.x1);
+        rect.x1 = rect.x0.saturating_add(width).min(bounds.x1);
+    }
+    if size[1].is_finite() && size[1] > 0.0 {
+        let height = (size[1].min(1.0) * resolution[1].max(1) as f32).round() as usize;
+        rect.y0 = element.position.map_or(rect.y0, |p| {
+            bounds.y0 + (p[1].clamp(0.0, 1.0) * (bounds.y1 - bounds.y0) as f32) as usize
+        }).min(bounds.y1);
+        rect.y1 = rect.y0.saturating_add(height).min(bounds.y1);
+    }
+    rect
 }
 
 fn rect(
@@ -698,6 +731,108 @@ mod tests {
             order,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn button_size_overrides_both_axes_in_positioned_row_and_column_layouts() {
+        for (position, parent_layout, origin) in [
+            (Some([0.25, 0.25]), WidgetLayout::Column, [50, 25]),
+            (None, WidgetLayout::Column, [12, 12]),
+            (None, WidgetLayout::Row, [12, 12]),
+        ] {
+            let mut button = element("Button", WidgetElementKind::Button, 0);
+            button.position = position;
+            button.parent_layout = parent_layout;
+            button.size = Some([0.25, 0.1]);
+            let layout = compute_widget_layout([200, 100], &[button]);
+            let expected = WidgetElementRect {
+                index: 0, x0: origin[0], y0: origin[1],
+                x1: origin[0] + 50, y1: origin[1] + 10,
+            };
+            assert_eq!(layout[0].shape, WidgetShape::Rect(expected));
+            assert_eq!(layout[0].label_box, expected);
+            assert_eq!(layout[0].clip, expected);
+        }
+    }
+
+    #[test]
+    fn button_size_keeps_automatic_extents_per_unset_or_invalid_axis() {
+        let mut button = element("Button", WidgetElementKind::Button, 0);
+        let automatic = widget_element_rects([200, 100], &[button.clone()])[0];
+        assert_eq!(automatic, WidgetElementRect { index: 0, x0: 12, y0: 12, x1: 188, y1: 69 });
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            button.size = Some([invalid, invalid]);
+            assert_eq!(widget_element_rects([200, 100], &[button.clone()])[0], automatic);
+            button.size = Some([0.25, invalid]);
+            assert_eq!(widget_element_rects([200, 100], &[button.clone()])[0],
+                WidgetElementRect { x1: 62, ..automatic });
+            button.size = Some([invalid, 0.1]);
+            assert_eq!(widget_element_rects([200, 100], &[button.clone()])[0],
+                WidgetElementRect { y1: 22, ..automatic });
+        }
+        button.kind = WidgetElementKind::Label;
+        button.size = Some([0.25, 0.1]);
+        assert_eq!(widget_element_rects([200, 100], &[button])[0], automatic);
+    }
+
+    #[test]
+    fn oversized_button_is_clipped_to_panel_edges() {
+        let mut button = element("Button", WidgetElementKind::Button, 0);
+        button.position = Some([0.75, 0.75]);
+        button.size = Some([f32::MAX, f32::MAX]);
+        let layout = compute_widget_layout([200, 100], &[button]);
+        assert_eq!(layout[0].label_box, WidgetElementRect {
+            index: 0, x0: 150, y0: 75, x1: 200, y1: 100,
+        });
+    }
+
+    #[test]
+    fn sized_button_at_panel_edge_has_no_visible_extent() {
+        let mut button = element("Button", WidgetElementKind::Button, 0);
+        button.position = Some([1.0, 1.0]);
+        button.size = Some([0.25, 0.1]);
+        let layout = compute_widget_layout([200, 100], &[button]);
+        assert_eq!(layout[0].label_box, WidgetElementRect {
+            index: 0, x0: 200, y0: 100, x1: 200, y1: 100,
+        });
+    }
+
+    #[test]
+    fn sized_button_position_can_extend_beyond_its_automatic_slot() {
+        let mut button = element("Button", WidgetElementKind::Button, 0);
+        button.position = Some([0.1, 0.75]);
+        button.size = Some([0.25, 0.1]);
+        let mut menu = element("Menu", WidgetElementKind::Container, 0);
+        menu.layout = WidgetLayout::Radial;
+        let layout = compute_widget_layout([200, 100], &[button, menu]);
+        assert_eq!(layout[0].label_box, WidgetElementRect {
+            index: 0, x0: 20, y0: 75, x1: 70, y1: 85,
+        });
+    }
+
+    #[test]
+    fn nested_rectangular_button_uses_panel_dimensions_and_radial_size_is_ignored() {
+        let mut root = element("Root", WidgetElementKind::Container, 0);
+        root.layout = WidgetLayout::Row;
+        let column = element("Root/Column", WidgetElementKind::Container, 0);
+        let button = element("Root/Column/Button", WidgetElementKind::Button, 0);
+        let mut menu = element("Root/Menu", WidgetElementKind::Container, 0);
+        menu.layout = WidgetLayout::Radial;
+        let sector = element("Root/Menu/Sector", WidgetElementKind::Button, 0);
+        let mut elements = vec![root, column, button, menu, sector];
+        let automatic = compute_widget_layout([400, 200], &elements);
+        elements[2].size = Some([0.125, 0.25]);
+        elements[4].size = Some([0.125, 0.25]);
+        let sized = compute_widget_layout([400, 200], &elements);
+        assert_eq!(sized[0].label_box, WidgetElementRect {
+            index: 2, x0: 0, y0: 0, x1: 50, y1: 50,
+        });
+        assert_eq!(sized[1], automatic[1]);
+        elements[2].size = Some([1.0, 1.0]);
+        let clipped = compute_widget_layout([400, 200], &elements);
+        assert_eq!(clipped[0].label_box, WidgetElementRect {
+            index: 2, x0: 0, y0: 0, x1: 200, y1: 200,
+        });
     }
 
     #[test]

@@ -40,12 +40,14 @@ pub mod playback;
 pub mod input;
 pub mod level;
 pub mod log;
+pub mod multiplayer;
 pub mod math;
 pub mod net;
 pub mod physics;
 pub mod result;
 pub mod render;
 pub mod scene;
+pub mod scene_edit;
 pub mod stage_edit;
 pub mod xr;
 

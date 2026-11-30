@@ -208,7 +208,8 @@ impl WidgetRasterizer for SolidWidgetRasterizer {
                     // Accent pill + centred caption in near-white for contrast. A
                     // disabled button draws dimmed (it also never dispatches).
                     let pill = if el.enabled { col } else { dim_rgba(col) };
-                    // The label box only positions text; the shape is the button.
+                    // Shared layout applies the button's normalized size to both
+                    // its shape and label box, keeping pixels and hit bounds aligned.
                     for y in computed.clip.y0..computed.clip.y1.min(h) {
                         for x in computed.clip.x0..computed.clip.x1.min(w) {
                             if computed.contains([x as f32 + 0.5, y as f32 + 0.5]) {
@@ -1180,6 +1181,53 @@ mod tests {
         let res = [128, 128];
         // Index 2 ("Over") is the top-most at the shared coordinate.
         assert_eq!(widget_hit_test(res, &els, 0.25, 0.25), Some(2));
+    }
+
+    #[test]
+    fn sized_button_pixels_and_clicks_match_at_multiple_resolutions() {
+        let rasterizer = SolidWidgetRasterizer::new();
+        for resolution in [[80, 64], [240, 192]] {
+            for position in [[0.25, 0.25], [0.875, 0.875]] {
+                let mut button = leaf(
+                    "A caption that must stay inside the button",
+                    WidgetElementKind::Button,
+                    Some(position),
+                );
+                button.size = Some([0.25, 0.25]);
+                let mut p = panel(vec![button]);
+                p.resolution = resolution;
+                p.surface.opacity = 0.0;
+                let image = rasterizer.rasterize(&p);
+                let [w, h] = resolution.map(|v| v as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let u = (x as f32 + 0.5) / w as f32;
+                        let v = (y as f32 + 0.5) / h as f32;
+                        let expected = u >= position[0]
+                            && u < position[0] + 0.25
+                            && v >= position[1]
+                            && v < position[1] + 0.25;
+                        assert_eq!(image[(y * w + x) * 4 + 3] > 0, expected,
+                            "button pixels at {x},{y}, resolution={resolution:?}, position={position:?}");
+                        assert_eq!(widget_hit_test(resolution, &p.elements, u, v), expected.then_some(0),
+                            "button clicks at {x},{y}, resolution={resolution:?}, position={position:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_button_size_preserves_automatic_raster_and_clicks() {
+        let rasterizer = SolidWidgetRasterizer::new();
+        let button = leaf("Automatic", WidgetElementKind::Button, Some([0.25, 0.25]));
+        let mut p = panel(vec![button]);
+        p.surface.opacity = 0.0;
+        let original = rasterizer.rasterize(&p);
+        assert_eq!(widget_hit_test(p.resolution, &p.elements, 0.9, 0.5), Some(0));
+        p.elements[0].size = Some([0.0, 0.0]);
+        assert_eq!(rasterizer.rasterize(&p), original);
+        assert_eq!(widget_hit_test(p.resolution, &p.elements, 0.9, 0.5), Some(0));
     }
 
     #[test]

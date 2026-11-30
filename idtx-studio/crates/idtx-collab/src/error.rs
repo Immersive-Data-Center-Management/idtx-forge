@@ -1,5 +1,9 @@
 #[derive(Debug, thiserror::Error)]
 pub enum CollabError {
+    #[error("collaboration contract: {0}")]
+    Contract(String),
+    #[error("network policy: {0}")]
+    NetworkPolicy(String),
     #[error("http {status}: {body}")]
     Http { status: u16, body: String },
     #[error("unauthorized")]

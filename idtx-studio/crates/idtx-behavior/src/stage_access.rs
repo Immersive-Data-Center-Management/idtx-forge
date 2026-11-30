@@ -134,6 +134,7 @@ pub(crate) struct SpawnCompletion {
 
 /// Per-store host state carried by the wasmtime `Store<HostState>`.
 pub struct HostState {
+    pub(crate) multiplayer: crate::multiplayer::MultiplayerQueue,
     pub(crate) input_capture: Arc<Mutex<crate::input_capture::InputCapture>>,
     pub(crate) input_owner_key: String,
     pub(crate) input_player: WireEntity,
@@ -311,6 +312,7 @@ impl HostState {
     ) -> Self {
         Self {
             behavior_context: None,
+            multiplayer: crate::multiplayer::MultiplayerQueue::new(budget.clone()),
             spawn_generation: 1,
             hook_error: None,
             spawn_records: std::collections::BTreeMap::new(),
@@ -362,6 +364,7 @@ impl HostState {
 
     /// A disabled instance cannot publish more work or retain undelivered work.
     pub(crate) fn disable_work(&mut self) {
+        self.multiplayer.clear();
         self.cancel_level_transition = false;
         self.spawn_records.clear();
         self.spawn_completions.clear();
@@ -434,6 +437,7 @@ impl HostState {
         if !self.capabilities.xform_write {
             return Err(ErrorCode::CapabilityDenied);
         }
+        self.authorize_local_mutation(entity, None)?;
         let world = self.world_mut().ok_or(ErrorCode::NotFound)?;
         let e = resolve_live(world, entity)?;
         if self.scene_backend.as_ref().is_some_and(|b| b.animation_owns_transform(world, e)) {
@@ -795,6 +799,7 @@ impl HostState {
         if clip.is_empty() || clip.len() > 256 || !value.is_finite() {
             return Err(ErrorCode::InvalidArgument);
         }
+        self.authorize_local_mutation(target, None)?;
         self.playback.post(target, clip, kind, value)
     }
 
@@ -812,6 +817,7 @@ impl HostState {
         if !self.capabilities.physics {
             return Err(ErrorCode::CapabilityDenied);
         }
+        self.authorize_local_mutation(target, None)?;
         self.physics_control.post(target, simulated)
     }
 
@@ -828,6 +834,12 @@ impl HostState {
         if !self.capabilities.stage_edit {
             return Err(ErrorCode::CapabilityDenied);
         }
+        let child = match &op {
+            SessionEditOp::DefinePrim { name, .. } | SessionEditOp::SpawnReference { name, .. }
+            | SessionEditOp::AttachHud { name, .. } | SessionEditOp::SetWidgetValue { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        self.authorize_local_mutation(target, child)?;
         self.session_edits.post(target, op)
     }
 
@@ -839,6 +851,7 @@ impl HostState {
     ) -> Result<idtx_behavior_abi::StageEditTicket, ErrorCode> {
         use idtx_behavior_abi::{MAX_POINT_INSTANCES, StageEditTicket, StageEditResult};
         if !self.capabilities.stage_edit { return Err(ErrorCode::CapabilityDenied); }
+        self.authorize_local_mutation(target, None)?;
         if invisible_ids.len() > MAX_POINT_INSTANCES
             || self.edit_records.len() >= MAX_PENDING_EDIT_TICKETS {
             return Err(ErrorCode::InvalidArgument);
@@ -903,6 +916,21 @@ impl HostState {
 
     pub fn validate_target(&self, entity: WireEntity) -> Result<(), ErrorCode> {
         resolve_live(self.world().ok_or(ErrorCode::NotFound)?, entity).map(|_| ())
+    }
+
+    /// Legacy local APIs cannot acquire shared authority. Repeated by native
+    /// apply paths because a mount can activate after command admission.
+    fn authorize_local_mutation(&self, target: WireEntity, child: Option<&str>) -> Result<(), ErrorCode> {
+        let Some(world) = self.world() else { return Ok(()); };
+        let Some(domains) = world.get_resource::<crate::domains::ProtectedDomains>() else { return Ok(()); };
+        if domains.is_empty() { return Ok(()); }
+        let target = if target.is_null() { self.self_entity } else { target };
+        let entity = resolve_live(world, target)?;
+        let path = world.get::<ec::UsdPath>(entity).map(|p| p.0.clone())
+            .or_else(|| self.scene_backend.as_ref().and_then(|backend| backend.path_of(world, entity)));
+        let Some(path) = path else { return Ok(()); };
+        let blocked = child.map_or_else(|| domains.blocks_mutation(&path), |name| domains.blocks_child(&path, name));
+        if blocked { Err(ErrorCode::ReadOnly) } else { Ok(()) }
     }
 
     /// Authored selected-prim data, read only from the session's ECS snapshot.
@@ -1003,6 +1031,7 @@ impl HostState {
             parent
         };
         resolve_live(self.world().ok_or(ErrorCode::NotFound)?, parent)?;
+        self.authorize_local_mutation(parent, Some(&name))?;
         if self.pending_spawn_count() >= MAX_PENDING_SPAWN_TICKETS {
             return Err(ErrorCode::InvalidArgument);
         }

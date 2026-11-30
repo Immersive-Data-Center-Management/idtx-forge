@@ -49,6 +49,8 @@ pub(crate) fn runtime_binding_permitted(
 ) -> bool {
     if !reference.enabled || reference.kind != BehaviorKind::Runtime { return false; }
     let node = world.get::<PrimNode>(entity);
+    if node.is_some_and(|node| world.get_resource::<idtx_behavior::domains::ProtectedDomains>()
+        .is_some_and(|domains| domains.contains(&node.path))) { return false; }
     if node.is_some_and(|node| !node.state.active || !node.state.loaded) { return false; }
     match resolve_owning_player_role(world, entity) {
         NetRole::Local | NetRole::Unowned => {}

@@ -150,7 +150,7 @@ class "IdtxBehaviorAPI" (
         server-role pawn, not just a locally-owned one."""
     )
     uniform token[] idtx:behavior:capabilities (
-        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control"]
+        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control", "multiplayer"]
         doc = """Granted capability buckets. A bucket is granted iff its token is
         present. The host links only the granted buckets into the wasmtime
         linker; an ungranted import is absent, so a module referencing it fails
@@ -477,13 +477,25 @@ class IdtxWidgetFieldString "IdtxWidgetFieldString" (
 
 class IdtxWidgetButton "IdtxWidgetButton" (
     inherits = </IdtxWidgetElement>
-    doc = """Clickable button element. Interactivity (dispatch through
-    idtx-behavior) attaches via an API schema in a later phase; this prim carries
-    only the declarative label + enabled state."""
+    doc = """Clickable button element with a caption, enabled state and optional
+    rectangular size. The owning panel rasterizes the button and uses the same
+    bounds for pointer interaction. Radial containers define their child buttons
+    as sectors instead of rectangles."""
 )
 {
     string idtx:widget:label = "" (
         doc = """Button caption text."""
+    )
+    float2 idtx:widget:size = (0, 0) (
+        doc = """Rectangular button size (width, height), normalized to the owning
+        panel's full width and height, independent of rasterization resolution.
+        Each positive finite component overrides that axis's automatic size;
+        zero, negative or non-finite components keep automatic sizing. Thus
+        (0, 0) preserves the existing layout and (0.25, 0.1) requests one quarter
+        of the panel width and one tenth of its height. Extents start at the
+        automatic or authored position and are clipped to the panel or containing
+        layout bounds. Unlike panel size, these values are not world units.
+        Ignored for buttons arranged as sectors by a radial container."""
     )
     color3f idtx:widget:color (
         doc = """Optional linear button fill color; unset uses the runtime accent."""

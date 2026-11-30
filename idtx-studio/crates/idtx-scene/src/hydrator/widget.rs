@@ -231,6 +231,15 @@ impl SchemaHydrator for WidgetSchemaHydrator {
                 // paint/stacking order.
                 let position = read_float2_attribute(service, *el_prim, ATTR_WIDGET_POSITION)
                     .filter(|p| *p != [0.0, 0.0]);
+                let element_size = if kind == WidgetElementKind::Button {
+                    read_float2_attribute(service, *el_prim, ATTR_WIDGET_SIZE)
+                        // Canonical automatic axes also keep component equality
+                        // stable when an authored dimension is NaN.
+                        .map(|size| size.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 }))
+                        .filter(|size| *size != [0.0, 0.0])
+                } else {
+                    None
+                };
                 let order = read_int_attribute(service, *el_prim, ATTR_WIDGET_ORDER).unwrap_or(0);
                 // Per-element font configuration.
                 // `fontFamily` selects a registered family (unknown/absent → the
@@ -281,6 +290,7 @@ impl SchemaHydrator for WidgetSchemaHydrator {
                         color,
                         value,
                         position,
+                        size: element_size,
                         order,
                         font_family,
                         font_size,
@@ -514,6 +524,8 @@ fn widget_content_hash(
             None => 0u8.hash(&mut h),
         }
         el.order.hash(&mut h);
+        // Button dimensions affect both the filled shape and caption layout.
+        el.size.map(|size| size.map(f32::to_bits)).hash(&mut h);
         // Font configuration: a family or size edit must re-rasterize.
         el.font_family.hash(&mut h);
         match el.font_size {

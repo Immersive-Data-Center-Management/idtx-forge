@@ -533,7 +533,32 @@ impl BehaviorHost {
     pub fn clear_stage_edit_results(&mut self) {
         for live in self.instances.values_mut() {
             live.store.data_mut().clear_stage_edit_results();
+            live.store.data_mut().multiplayer.clear();
         }
+    }
+
+    /// Drain typed lifecycle work after behavior dispatch, without performing
+    /// networking inside a WASM hook. Result capacity remains reserved.
+    pub fn drain_multiplayer_requests(&mut self) -> Vec<crate::multiplayer::MultiplayerRequest> {
+        self.instances.values_mut().flat_map(|live| live.store.data_mut().multiplayer.drain()).collect()
+    }
+
+    /// False after stop/detach or after a terminal result. Check before applying
+    /// delayed network results to a workspace.
+    #[must_use]
+    pub fn has_pending_multiplayer(&self, ticket: u64) -> bool {
+        self.instances.values().any(|live| live.store.data().multiplayer.has_pending(ticket))
+    }
+
+    /// Complete exactly the requesting behavior ticket. Bodies are bounded
+    /// credential-free JSON; oversized bodies become an explicit failure.
+    pub fn finish_multiplayer(&mut self, ticket: u64, error: idtx_behavior_abi::ErrorCode, body: &[u8]) -> bool {
+        self.instances.values_mut().any(|live| live.store.data_mut().multiplayer.finish(ticket, error, body))
+    }
+
+    /// Stop/travel cancels queued and outstanding lifecycle requests.
+    pub fn clear_multiplayer_requests(&mut self) {
+        for live in self.instances.values_mut() { live.store.data_mut().multiplayer.clear(); }
     }
 
     /// Update a ticket only in the store that owns it. False means it was cancelled.
@@ -570,6 +595,7 @@ impl BehaviorHost {
             if changed {
                 data.clear_spawn_completions();
                 data.cancel_pending_edits();
+                data.multiplayer.clear();
             }
         }
     }

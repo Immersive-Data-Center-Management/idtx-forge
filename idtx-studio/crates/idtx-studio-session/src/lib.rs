@@ -6,6 +6,8 @@
 mod behavior;
 mod behavior_bindings;
 mod runtime_prototypes;
+#[cfg(feature = "authoring")]
+mod scene_edit;
 mod presentation;
 #[cfg(test)]
 mod purpose_tests;
@@ -17,6 +19,8 @@ pub use curve_tools::CurveToolState;
 mod invalidation;
 #[cfg(all(feature = "remote", feature = "authoring"))]
 mod collab_prepare;
+#[cfg(all(feature = "remote", feature = "authoring"))]
+mod multiplayer;
 #[cfg(all(feature = "remote", feature = "authoring"))]
 mod collab_attributes;
 /// Runtime-only rigid-body physics subsystem (`UsdPhysics` → Rapier). Gated by
@@ -1185,6 +1189,8 @@ pub struct StudioSession {
     #[cfg(feature = "remote")]
     collab: Option<idtx_collab::client::CollabClient>,
     #[cfg(all(feature = "remote", feature = "authoring"))]
+    multiplayer: multiplayer::MultiplayerService,
+    #[cfg(all(feature = "remote", feature = "authoring"))]
     collab_preparation: Option<collab_prepare::Preparation>,
     /// Applied remote local matrices for the next notice batch. Suppress only
     /// matching values, not a newer local edit that happens to share the path.
@@ -1631,6 +1637,8 @@ impl StudioSession {
             auth_scopes: idtx_auth::AuthScopes::default(),
             #[cfg(feature = "remote")]
             collab: None,
+            #[cfg(all(feature = "remote", feature = "authoring"))]
+            multiplayer: multiplayer::MultiplayerService::default(),
             #[cfg(all(feature = "remote", feature = "authoring"))]
             collab_preparation: None,
             #[cfg(feature = "remote")]
@@ -6164,6 +6172,22 @@ impl StudioSession {
     /// Returns `true` if any changes were processed, `false` if the stage was
     /// quiet this tick.
     pub fn tick(&mut self) -> Result<bool, SessionError> {
+        #[cfg(all(feature = "remote", feature = "authoring"))]
+        self.pump_multiplayer();
+        #[cfg(not(all(feature = "remote", feature = "authoring")))]
+        for request in self.behaviors.drain_multiplayer_requests() {
+            #[cfg(feature = "authoring")]
+            if request.op.is_scene_edit() {
+                let ticket = request.ticket;
+                if let Err(message) = scene_edit::submit(self, request) {
+                    self.behaviors.finish_multiplayer(ticket, idtx_behavior_abi::ErrorCode::InvalidArgument,
+                        &serde_json::to_vec(&serde_json::json!({"message":message})).unwrap_or_default());
+                }
+                continue;
+            }
+            self.behaviors.finish_multiplayer(request.ticket, idtx_behavior_abi::ErrorCode::Unsupported,
+                br#"{"message":"this runtime lacks remote/authoring multiplayer support"}"#);
+        }
         let Some(batch) = self.service.drain_changes()? else {
             // No USD changes — still process any queued inbound remote edits.
             #[cfg(all(feature = "remote", feature = "authoring"))]
@@ -9193,7 +9217,11 @@ impl StudioSession {
         self.behavior_instance_opacities.clear();
         if let Err(error) = self.tick() {
             tracing::warn!(%error, "behavior tick skipped after failed scene projection");
+            #[cfg(all(feature = "remote", feature = "authoring"))]
+            self.fail_multiplayer_projection(&error.to_string());
             self.fail_pending_runtime_projection();
+            #[cfg(feature = "authoring")]
+            scene_edit::complete(self, Some(&error.to_string()));
             return false;
         }
         if self.authored_behaviors_enabled && self.behavior_reconcile_pending {
@@ -9205,6 +9233,10 @@ impl StudioSession {
             tracing::debug!(elapsed_us = started.elapsed().as_micros() as u64, "behavior reconciliation");
         }
         self.settle_runtime_spawns();
+        #[cfg(feature = "authoring")]
+        scene_edit::complete(self, None);
+        #[cfg(all(feature = "remote", feature = "authoring"))]
+        self.complete_multiplayer_projection();
         // Read the stage animation clock before the split-borrow (both
         // borrows end here) so the host's `idtx_time_code` import tracks the
         // same clock that drives geometry/skeleton animation.
@@ -9477,6 +9509,16 @@ impl StudioSession {
                 self.reject_runtime_spawn(&edit.op, idtx_behavior_abi::ErrorCode::StaleHandle);
                 continue;
             };
+            let child = match &edit.op {
+                SessionEditOp::DefinePrim { name, .. } | SessionEditOp::SpawnReference { name, .. }
+                | SessionEditOp::AttachHud { name, .. } | SessionEditOp::SetWidgetValue { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            if self.hydrator.world().get_resource::<idtx_behavior::domains::ProtectedDomains>()
+                .is_some_and(|domains| child.map_or_else(|| domains.blocks_mutation(&path), |name| domains.blocks_child(&path, name))) {
+                self.reject_runtime_spawn(&edit.op, idtx_behavior_abi::ErrorCode::ReadOnly);
+                continue;
+            }
             // Dedup redundant visibility: a behavior that re-asserts the same
             // visibility every frame (a gaze cursor held visible while aiming)
             // must not re-author it — a VISIBILITY write forces a full re-extract
@@ -9911,6 +9953,9 @@ impl StudioSession {
         };
         for cmd in commands {
             if let Some(entity) = Entity::try_from_bits(cmd.target.to_bits()) {
+                if self.hydrator.world().get::<PrimNode>(entity).is_some_and(|node|
+                    self.hydrator.world().get_resource::<idtx_behavior::domains::ProtectedDomains>()
+                        .is_some_and(|domains| domains.blocks_mutation(&node.path))) { continue; }
                 sub.set_body_simulated(entity, cmd.simulated);
             }
         }

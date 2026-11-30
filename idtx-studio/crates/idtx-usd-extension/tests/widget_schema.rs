@@ -273,3 +273,48 @@ fn widget_panel_schema_fallbacks_resolve() {
         size.value_repr
     );
 }
+
+/// Button size defaults to automatic sizing, independently of the panel's
+/// physical-size fallback. Authored dimensions override the button fallback.
+#[test]
+#[ignore = "requires USD link (IDTX_USD_DIR + DYLD_LIBRARY_PATH)"]
+fn widget_button_size_fallback_and_authored_dimensions_resolve() {
+    idtx_usd_extension::install().expect("register IDTX USD schema plugin");
+    let dir = tempfile::tempdir().expect("temporary fixture directory");
+    let path = dir.path().join("button_sizes.usda");
+    std::fs::write(
+        &path,
+        r#"#usda 1.0
+def IdtxWidgetPanel "Panel"
+{
+    def IdtxWidgetButton "Automatic" {}
+    def IdtxWidgetButton "Sized"
+    {
+        float2 idtx:widget:size = (0.25, 0.125)
+    }
+    def IdtxWidgetButton "WidthOnly"
+    {
+        float2 idtx:widget:size = (0.5, 0)
+    }
+}
+"#,
+    )
+    .expect("write button size fixture");
+    let mut stage = StageService::open(&path).expect("open button size fixture");
+    stage.project_topology().expect("topology");
+
+    for (path, expected) in [
+        ("/Panel", "(0.2, 0.2)"),
+        ("/Panel/Automatic", "(0, 0)"),
+        ("/Panel/Sized", "(0.25, 0.125)"),
+        ("/Panel/WidthOnly", "(0.5, 0)"),
+    ] {
+        let prim = stage.prim_at_path(path).expect("fixture prim");
+        let size = stage
+            .eval_attribute(prim, ATTR_WIDGET_SIZE, 0.0, true)
+            .expect("eval size")
+            .expect("size resolves from authored value or schema fallback");
+        assert_eq!(size.type_name, "float2", "{path} size type");
+        assert_eq!(size.value_repr, expected, "{path} size value");
+    }
+}

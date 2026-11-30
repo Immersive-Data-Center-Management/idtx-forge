@@ -92,6 +92,10 @@ private:
     friend PointInstancerInspectionRaw inspect_point_instancer(const StageHandle&, rust::Str, double, bool);
     friend PointInstancerSamplesRaw sample_point_instancers(const StageHandle&, rust::Slice<const rust::String>, double, bool, bool);
     friend rust::String session_layer_text(const StageHandle&);
+    friend std::unique_ptr<StageHandle> clone_private_stage(const StageHandle&);
+    friend void set_embedded_payload(StageHandle&, rust::Str, rust::Str, rust::Str);
+    friend void set_session_active(StageHandle&, rust::Str, bool);
+    friend void reload_layer(StageHandle&, rust::Str);
 #ifdef IDTX_TEST_SUPPORT
     friend void conformance_fail_instancer_after(StageHandle&, std::uint32_t);
 #endif
@@ -315,6 +319,9 @@ private:
 };
 
 void register_plugins(rust::Str install_dir);
+std::unique_ptr<StageHandle> clone_private_stage(const StageHandle&);
+void set_embedded_payload(StageHandle&, rust::Str, rust::Str, rust::Str);
+void set_session_active(StageHandle&, rust::Str, bool);
 // Number of live stage handles process-wide (see the definition in usd_shim.cpp
 // for the increment/decrement discipline). For teardown leak-regression tests.
 std::uint64_t live_stage_handle_count();

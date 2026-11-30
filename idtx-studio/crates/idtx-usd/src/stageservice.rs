@@ -24,6 +24,7 @@ mod authoring;
 mod projection;
 mod structural;
 mod curves;
+mod multiplayer;
 pub use curves::curve_bake_owner;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -84,8 +84,22 @@ pub fn required_capabilities(wasm: &[u8]) -> Result<Capabilities, AnalyzeError> 
 pub fn verify_link(wasm: &[u8], configured: Capabilities) -> Result<LinkReport, AnalyzeError> {
     let engine = Engine::default();
     let module = Module::new(&engine, wasm)?;
-    let required = required_caps_impl(&engine, &module)?;
     let links = link_resolves(&engine, &module, configured)?;
+    let mut required = if links {
+        minimize_caps(&engine, &module, configured)?
+    } else {
+        required_caps_impl(&engine, &module)?
+    };
+    // The facade import has alternative link grants but the actual destination
+    // is resolved at runtime. Preserve explicitly configured local/shared
+    // authority; a linking-only probe cannot prove either destination unused.
+    if module
+        .imports()
+        .any(|i| i.module() == "idtx" && i.name() == "idtx_scene_edit_request")
+    {
+        required.stage_edit |= configured.stage_edit;
+        required.multiplayer |= configured.multiplayer;
+    }
     Ok(LinkReport {
         links,
         required,
@@ -115,7 +129,14 @@ fn required_caps_impl(engine: &Engine, module: &Module) -> Result<Capabilities, 
         return Err(AnalyzeError::UnsatisfiableImports(e.to_string()));
     }
 
-    let mut caps = Capabilities::all();
+    minimize_caps(engine, module, Capabilities::all())
+}
+
+fn minimize_caps(
+    engine: &Engine,
+    module: &Module,
+    mut caps: Capabilities,
+) -> Result<Capabilities, AnalyzeError> {
     for &token in KNOWN_CAPABILITIES {
         let mut trial = caps;
         trial.set_token(token, false);

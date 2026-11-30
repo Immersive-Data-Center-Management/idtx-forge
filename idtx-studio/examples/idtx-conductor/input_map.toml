@@ -1,0 +1,16 @@
+# Desktop only. The visible keyboard uses the mouse, including punctuation.
+[actions.move_forward]
+kind = "axis"
+bindings = [{ source = "Key/W", scale = 1.0 }, { source = "Key/S", scale = -1.0 }]
+
+[actions.move_right]
+kind = "axis"
+bindings = [{ source = "Key/D", scale = 1.0 }, { source = "Key/A", scale = -1.0 }]
+
+[actions.look]
+kind = "axis2"
+bindings = ["Mouse/Delta"]
+
+[actions."widgets.click"]
+kind = "button"
+bindings = ["Mouse/Left"]

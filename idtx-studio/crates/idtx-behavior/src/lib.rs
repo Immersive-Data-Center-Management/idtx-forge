@@ -21,6 +21,8 @@ pub mod events;
 pub mod host;
 pub mod input;
 pub mod level_transition;
+pub mod domains;
+pub mod multiplayer;
 pub mod limits;
 pub mod linker;
 pub mod manifest;

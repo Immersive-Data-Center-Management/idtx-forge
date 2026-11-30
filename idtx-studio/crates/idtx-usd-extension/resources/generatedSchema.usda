@@ -52,7 +52,7 @@ class "IdtxBehaviorAPI" (
 )
 {
     uniform token[] idtx:behavior:capabilities (
-        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control"]
+        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control", "multiplayer"]
         customData = {
             string userDocBrief = "Granted capability buckets."
         }
@@ -792,7 +792,7 @@ class IdtxWidgetFieldString "IdtxWidgetFieldString" (
 
 class IdtxWidgetButton "IdtxWidgetButton" (
     customData = {
-        string userDocBrief = "Clickable button element."
+        string userDocBrief = "Clickable button element with a caption, enabled state and optional rectangular size shared by rasterization and pointer interaction. Radial containers define child buttons as sectors."
     }
 )
 {
@@ -804,6 +804,11 @@ class IdtxWidgetButton "IdtxWidgetButton" (
     string idtx:widget:label = "" (
         customData = {
             string userDocBrief = "Button caption text."
+        }
+    )
+    float2 idtx:widget:size = (0, 0) (
+        customData = {
+            string userDocBrief = "Rectangular button size (width, height), normalized to the owning panel's full dimensions, independent of resolution. Each positive finite component overrides that axis's automatic size; zero, negative or non-finite components keep automatic sizing. Extents start at the automatic or authored position and are clipped to panel or containing layout bounds. Unlike panel size, these values are not world units. Ignored for radial sector buttons."
         }
     )
     float idtx:widget:opacity = 1

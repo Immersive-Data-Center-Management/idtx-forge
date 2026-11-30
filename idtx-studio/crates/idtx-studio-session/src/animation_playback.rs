@@ -66,6 +66,10 @@ fn apply_command_inner(world: &mut idtx_scene::bevy_ecs::world::World, service: 
         .ok_or("invalid animation target")?;
     let candidate = world.get::<AnimClipPlayer>(entity).and_then(|p| p.playhead(&cmd.clip))
         .ok_or_else(|| format!("missing animation player/clip {} on {:?}", cmd.clip, cmd.target))?;
+    if world.get_resource::<idtx_behavior::domains::ProtectedDomains>().is_some_and(|domains| {
+        world.get::<PrimNode>(entity).is_some_and(|node| domains.blocks_mutation(&node.path))
+            || candidate.targets.iter().any(|prim| service.path_for(*prim).is_some_and(|path| domains.blocks_mutation(path)))
+    }) { return Err("animation cannot modify an embedded mount or shared content".to_owned()); }
     if matches!(cmd.kind, PlaybackCommandKind::Play | PlaybackCommandKind::Pause | PlaybackCommandKind::Seek) {
         if let Some(declaration) = &candidate.declaration {
             service.prepare_animation_clip(declaration).map_err(|e| e.to_string())?;
@@ -329,6 +333,13 @@ impl StudioSession {
             .flat_map(|(entity, p)| p.playheads.iter().filter(|h| h.independent && h.error.is_empty()
                 && h.has_range() && !h.targets.is_empty()).map(move |h| (entity, h.clone()))).collect();
         for (entity, head) in requests {
+            if self.hydrator.world().get_resource::<idtx_behavior::domains::ProtectedDomains>()
+                .is_some_and(|domains| head.targets.iter().any(|prim| self.service.path_for(*prim)
+                    .is_some_and(|path| domains.blocks_mutation(path)))) {
+                if let Some(mut player) = self.hydrator.world_mut().get_mut::<AnimClipPlayer>(entity)
+                    && let Some(current) = player.playhead_mut(&head.clip) { current.release(); }
+                continue;
+            }
             let info = self.clip_target_sampling(&head.targets);
             if !head.sample_pending() && !(head.last_placement_time_code != placement_tc && info.animated_placement) { continue; }
             let transforms_only = !head.needs_initial_sample && head.declaration.as_ref().is_some_and(|d| d.source.is_empty())

@@ -13,6 +13,7 @@ use std::{
 use prost::Message as _;
 use tracing::{debug, warn};
 use tungstenite::stream::MaybeTlsStream;
+pub use crate::embedded::{MutationResult, MutationStatus};
 
 use crate::{
     coalesce::{CoalesceQueue, OutboundXform},
@@ -145,6 +146,10 @@ pub struct RemoteEdit {
     delivery_id: u64,
     pub prim_path: String,
     pub kind: RemoteEditKind,
+    /// Embedded profile provenance. Snapshot frames use request zero.
+    pub request_id: u64,
+    pub origin_membership_id: String,
+    pub epoch: String,
 }
 
 /// A protocol event surfaced from the background worker for diagnostics /
@@ -262,6 +267,13 @@ struct CommitWrite {
     cutoff: u64,
 }
 
+/// Transient JSON traffic never enters the USD revision or mutation journal.
+#[derive(Default)]
+struct PresenceQueues {
+    outbound: Mutex<VecDeque<serde_json::Value>>,
+    inbound: Mutex<VecDeque<serde_json::Value>>,
+}
+
 /// Thread-safe handle to the collaboration background worker.
 ///
 /// `send_transform` and `next_inbound` both take `&self` so they can be
@@ -300,6 +312,9 @@ pub struct CollabClient {
     owns_session: bool,
     /// Full WebSocket URL (`ws://` or `wss://`) stored for reconnect.
     ws_url: String,
+    network_policy: Option<idtx_net_guard::NetworkPolicy>,
+    presence: Arc<PresenceQueues>,
+    embedded: Option<Arc<Mutex<crate::embedded::EmbeddedOperations>>>,
 }
 
 impl std::fmt::Debug for CollabClient {
@@ -318,10 +333,10 @@ impl CollabClient {
     ///
     /// Panics if the OS refuses to spawn a new thread.
     pub fn connect(ws_url: &str, session_id: &str, token: &str) -> Result<Self, CollabError> {
-        Self::connect_inner(ws_url, session_id, token, false)
+        Self::connect_inner(ws_url, session_id, token, false, None)
     }
 
-    fn connect_inner(ws_url: &str, session_id: &str, token: &str, shared_auth: bool) -> Result<Self, CollabError> {
+    fn connect_inner(ws_url: &str, session_id: &str, token: &str, shared_auth: bool, network_policy: Option<idtx_net_guard::NetworkPolicy>) -> Result<Self, CollabError> {
         if ws_url.len() > 16 * 1024 || session_id.len() > 1024 || token.len() > 16 * 1024 {
             return Err(CollabError::WebSocket("connection parameters exceed limits".into()));
         }
@@ -336,6 +351,15 @@ impl CollabClient {
         let commit_gate = Arc::new(Mutex::new(CommitGate::default()));
         let applied_seq = Arc::new(AtomicU64::new(0));
         let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+        let presence = Arc::new(PresenceQueues::default());
+        let presence_clone = presence.clone();
+        let worker_policy = network_policy.clone();
+        let embedded = network_policy.as_ref().map(|_| {
+            let membership = reqwest::Url::parse(ws_url).ok().and_then(|url| url.query_pairs()
+                .find(|(key, _)| key == "membership_id").map(|(_, value)| value.into_owned())).unwrap_or_default();
+            Arc::new(Mutex::new(crate::embedded::EmbeddedOperations::new(membership)))
+        });
+        let embedded_clone = embedded.clone();
 
         let permit = crate::transport::Permit::acquire()?;
         let socket_control = Arc::new(Mutex::new(None));
@@ -366,7 +390,7 @@ impl CollabClient {
             .name("idtx-collab".into())
             .spawn(move || {
                 let _permit = permit;
-                let socket = match crate::transport::connect(&url, &worker_token, &control) {
+                let socket = match crate::transport::connect_policy(&url, &worker_token, &control, worker_policy.as_ref()) {
                     Ok(socket) => socket,
                     Err(error) => {
                         push_event(&ev_clone, CollabEvent::Error { code: "connect_failed".into(), message: error.to_string() });
@@ -389,6 +413,8 @@ impl CollabClient {
                     shared_auth,
                     &stop_rx,
                     &sid,
+                    &presence_clone,
+                    embedded_clone.as_deref(),
                 );
             })
             .expect("spawn idtx-collab thread");
@@ -416,6 +442,9 @@ impl CollabClient {
             shared_auth,
             owns_session: true,
             ws_url: ws_url.to_owned(),
+            network_policy,
+            presence,
+            embedded,
         })
     }
 
@@ -437,9 +466,98 @@ impl CollabClient {
         let header = idtx_auth::authorization_header_for(&http_origin_from_ws(ws_url))
             .ok_or_else(|| CollabError::WebSocket("login required".into()))?;
         let token = header.strip_prefix("Bearer ").ok_or_else(|| CollabError::WebSocket("bearer login required".into()))?;
-        let mut client = Self::connect_inner(ws_url, session_id, token, true)?;
+        let mut client = Self::connect_inner(ws_url, session_id, token, true, None)?;
         client.owns_session = owns_session;
         Ok(client)
+    }
+
+    /// Runtime embedded connections must honor the same project egress policy
+    /// as the REST control plane. This connection never owns server teardown.
+    pub fn connect_shared_policy(ws_url: &str, session_id: &str, policy: idtx_net_guard::NetworkPolicy) -> Result<Self, CollabError> {
+        let header = idtx_auth::authorization_header_for(&http_origin_from_ws(ws_url))
+            .ok_or_else(|| CollabError::WebSocket("login required".into()))?;
+        let token = header.strip_prefix("Bearer ").ok_or_else(|| CollabError::WebSocket("bearer login required".into()))?;
+        let mut client = Self::connect_inner(ws_url, session_id, token, true, Some(policy))?;
+        client.owns_session = false;
+        Ok(client)
+    }
+
+    /// Queue a bounded transient Core presence frame. Latest unsent poses
+    /// coalesce; activation, heartbeat and inactivation preserve ordering.
+    /// The caller must negotiate participant permission and wait for readiness.
+    pub fn send_presence(&self, frame: serde_json::Value) -> bool {
+        if !self.is_synced() || !matches!(frame.get("type").and_then(serde_json::Value::as_str),
+            Some("presence.activate" | "presence.inactivate" | "presence.heartbeat" | "presence.pose" | "presence.roster"))
+            || serde_json::to_vec(&frame).map_or(true, |bytes| bytes.len() > 4096) { return false; }
+        let Ok(mut queue) = self.presence.outbound.lock() else { return false };
+        if frame["type"] == "presence.pose" && queue.back().is_some_and(|last| last["type"] == "presence.pose") {
+            queue.pop_back();
+        }
+        if queue.len() >= 32 { return false; }
+        queue.push_back(frame);
+        true
+    }
+
+    /// Includes `collaboration.handshake`, presence roster, poses and results.
+    #[must_use]
+    pub fn drain_presence(&self) -> Vec<serde_json::Value> {
+        self.presence.inbound.lock().map(|mut queue| queue.drain(..).collect()).unwrap_or_default()
+    }
+
+    /// Admit a server-authoritative create and return its correlation ticket.
+    /// Initial local placement is atomic with creation in Core. `None` means
+    /// unsupported, unready, invalid input or full queues; no request was sent.
+    pub fn send_create_prim_tracked(&self, parent_path: &str, usd_type_name: &str,
+        local_transform: Option<RemoteWorldTransform>) -> Option<u64> {
+        let prim_type = PrimType::from_usd_type_name(usd_type_name)?;
+        if !embedded_path(parent_path, true) || local_transform.as_ref().is_some_and(|value| !finite_transform(value)) { return None; }
+        let world_transform = local_transform.map(|value| crate::proto::create_prim_request::WorldTransform::Matrix(
+            embedded_wire_from_usd(embedded_matrix(value))));
+        self.admit_embedded(base_message::Payload::CreatePrim(CreatePrimRequest {
+            session_id:self.session_id.clone(), parent_path:parent_path.into(), r#type:prim_type as i32,
+            ref_type:None, reference_path:None, world_transform }))
+    }
+
+    /// Admit a local transform in the remote prim's parent frame. This never
+    /// authors a speculative transform into the workspace or the replica.
+    pub fn send_transform_tracked(&self, prim_path: &str, local_transform: RemoteWorldTransform) -> Option<u64> {
+        if !embedded_path(prim_path, false) || !finite_transform(&local_transform) { return None; }
+        // Core creation uses xformOp:transform; its current snapshot reader
+        // prefers that attribute even after a later TRS stack supersedes it.
+        // Keep embedded writes in one matrix representation so late joins see
+        // the same authoritative pose. The embedded wire is verbatim USD rows.
+        let transform = transform_update::Transform::Matrix(embedded_wire_from_usd(embedded_matrix(local_transform)));
+        self.admit_embedded(base_message::Payload::XformUpdate(TransformUpdate {
+            session_id:self.session_id.clone(), usd_file:String::new(), prim_path:prim_path.into(),
+            transform:Some(transform), timestamp:now_millis() }))
+    }
+
+    pub fn send_set_prim_active_tracked(&self, prim_path: &str, active: bool) -> Option<u64> {
+        if !embedded_path(prim_path, false) { return None; }
+        self.admit_embedded(base_message::Payload::SetPrimActive(SetPrimActiveRequest {
+            session_id:self.session_id.clone(), prim_path:prim_path.into(), active }))
+    }
+
+    fn admit_embedded(&self, payload: base_message::Payload) -> Option<u64> {
+        if !self.is_synced() { return None; }
+        let embedded = self.embedded.as_ref()?;
+        let mut operations = embedded.lock().ok()?;
+        if !self.is_synced() { return None; }
+        if let base_message::Payload::SetPrimAttributes(request) = &payload
+            && !embedded_path(&request.prim_path, false) { return None; }
+        operations.progress(self.applied_seq());
+        let request_id = self.journal.lock().ok()?.allocate_id();
+        operations.admit(BaseMessage { session_id:Some(self.session_id.clone()), request_id,
+            server_seq:self.applied_seq(), payload:Some(payload) }).then_some(request_id)
+    }
+
+    /// One terminal result for each admitted tracked operation. Drain regularly
+    /// to release callback capacity. Applied results require canonical echo
+    /// application; transport receipt alone cannot complete a successful ticket.
+    #[must_use]
+    pub fn drain_mutation_results(&self) -> Vec<MutationResult> {
+        self.embedded.as_ref().and_then(|operations| operations.lock().ok())
+            .map(|mut operations| operations.drain_results(self.applied_seq())).unwrap_or_default()
     }
 
     /// Queue a local transform edit for outbound sync (coalesced, last-writer-wins).
@@ -451,6 +569,7 @@ impl CollabClient {
     ///
     /// [`send_transform_separate`]: Self::send_transform_separate
     pub fn send_transform(&self, prim_path: String, matrix: UsdMat4) -> bool {
+        if self.embedded.is_some() { return self.send_transform_tracked(&prim_path, RemoteWorldTransform::Matrix(matrix)).is_some(); }
         self.enqueue(DeferredEdit::Transform(prim_path, crate::coalesce::AuthoredXform {
             transform: OutboundXform::Matrix(matrix), base_seq: self.applied_seq(),
         }))
@@ -475,6 +594,7 @@ impl CollabClient {
         rotation_deg: [f64; 3],
         scale: [f64; 3],
     ) -> bool {
+        if self.embedded.is_some() { return self.send_transform_tracked(&prim_path, RemoteWorldTransform::Separate { translation, rotation_deg, scale }).is_some(); }
         self.enqueue(DeferredEdit::Transform(prim_path, crate::coalesce::AuthoredXform {
             transform: OutboundXform::Separate { translation, rotation_deg, scale }, base_seq: self.applied_seq(),
         }))
@@ -487,6 +607,7 @@ impl CollabClient {
     /// when the server's `CreatePrimBroadcast` arrives (see [`Self::next_inbound`]).
     #[must_use]
     pub fn send_create_prim(&self, parent_path: &str, usd_type_name: &str) -> bool {
+        if self.embedded.is_some() { return self.send_create_prim_tracked(parent_path, usd_type_name, None).is_some(); }
         let Some(prim_type) = PrimType::from_usd_type_name(usd_type_name) else {
             return false;
         };
@@ -520,6 +641,8 @@ impl CollabClient {
         reference_path: &str,
         as_payload: bool,
     ) -> bool {
+        // Core embedded-v1 deliberately excludes external asset composition.
+        if self.embedded.is_some() { return false; }
         let ref_type = if as_payload {
             PrimRefType::Payload
         } else {
@@ -548,6 +671,7 @@ impl CollabClient {
     /// server-authoritative create path.
     #[must_use]
     pub fn send_set_prim_active(&self, prim_path: &str, active: bool) -> bool {
+        if self.embedded.is_some() { return self.send_set_prim_active_tracked(prim_path, active).is_some(); }
         self.enqueue(DeferredEdit::SetActive(PendingSetActive {
                     base_seq: self.applied_seq(),
                     prim_path: prim_path.to_owned(),
@@ -569,6 +693,10 @@ impl CollabClient {
         if let Err(reason) = crate::attributes::validate_attributes(&unique) {
             push_event(&self.events, CollabEvent::Error { code: "invalid_attributes".into(), message: reason });
             return None;
+        }
+        if self.embedded.is_some() {
+            return self.admit_embedded(base_message::Payload::SetPrimAttributes(crate::proto::SetPrimAttributesRequest {
+                session_id:self.session_id.clone(), prim_path:prim_path.into(), attributes:unique }));
         }
         let request_id = self.journal.lock().ok()?.allocate_id();
         let request = BaseMessage {
@@ -631,6 +759,7 @@ impl CollabClient {
     /// Capture the current outbound prefix. New edits are deferred until its
     /// acknowledgements, stage application and HTTP persistence have completed.
     pub fn begin_commit(&self) -> Result<mpsc::Receiver<Result<u64, String>>, CollabError> {
+        if self.embedded.is_some() { return Err(CollabError::Contract("embedded persistence uses explicit checkpoint/publish with a source revision".into())); }
         if !self.is_synced() { return Err(CollabError::WebSocket("collaboration is not synchronized".into())); }
         let mut gate = self.commit_gate.lock().map_err(|_| CollabError::WebSocket("commit state unavailable".into()))?;
         if gate.pending.is_some() { return Err(CollabError::WebSocket("commit already in progress".into())); }
@@ -714,6 +843,9 @@ impl CollabClient {
             }
         }
         let Some(edit) = queue.pop_front() else { return false };
+        if let Some(embedded) = &self.embedded && let Ok(mut operations) = embedded.lock() {
+            operations.applied(edit.request_id, &edit.origin_membership_id, &edit.epoch);
+        }
         self.snapshot_seq.fetch_max(edit.server_seq, Ordering::AcqRel);
         if matches!(edit.kind, RemoteEditKind::SnapshotComplete) {
             self.applied_seq.fetch_max(self.snapshot_seq.load(Ordering::Acquire), Ordering::AcqRel);
@@ -760,6 +892,7 @@ impl CollabClient {
     /// All sent uncommitted intent and known outcomes, including lost acks.
     #[must_use]
     pub fn operation_journal(&self) -> Vec<crate::journal::Operation> {
+        if let Some(embedded) = &self.embedded { return embedded.lock().map(|operations| operations.evidence()).unwrap_or_default(); }
         self.journal.lock().map(|journal| journal.operations.values().cloned().collect()).unwrap_or_default()
     }
 
@@ -892,6 +1025,11 @@ impl CollabClient {
         let commit_origin = self.http_origin();
         let worker_token = self.token.clone();
         let shared_auth = self.shared_auth;
+        // Old incarnations must never publish or deliver into a replacement.
+        self.presence = Arc::new(PresenceQueues::default());
+        let presence_clone = self.presence.clone();
+        let worker_policy = self.network_policy.clone();
+        let embedded_clone = self.embedded.clone();
         let sid = self.session_id.clone();
         let worker = thread::Builder::new()
             .name("idtx-collab".into())
@@ -901,7 +1039,7 @@ impl CollabClient {
                 if let Ok(mut old) = old_inbound.lock() {
                     recovery.lock().expect("recovery").extend(old.drain(..));
                 }
-                let socket = match crate::transport::connect(&url, &worker_token, &control) {
+                let socket = match crate::transport::connect_policy(&url, &worker_token, &control, worker_policy.as_ref()) {
                     Ok(socket) => socket,
                     Err(error) => {
                         push_event(&ev_clone, CollabEvent::Error { code: "connect_failed".into(), message: error.to_string() });
@@ -924,6 +1062,8 @@ impl CollabClient {
                     shared_auth,
                     &stop_rx,
                     &sid,
+                    &presence_clone,
+                    embedded_clone.as_deref(),
                 );
             })
             .expect("spawn idtx-collab thread");
@@ -1087,11 +1227,14 @@ fn run_loop(
     shared_auth: bool,
     stop_rx: &mpsc::Receiver<()>,
     session_id: &str,
+    presence: &PresenceQueues,
+    embedded: Option<&Mutex<crate::embedded::EmbeddedOperations>>,
 ) {
     // Send a WebSocket Ping every 25 s so the server does not close the
     // connection due to an idle timeout before the user starts editing.
     const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
     let mut last_keepalive = std::time::Instant::now();
+    let mut last_presence = std::time::Instant::now();
 
     // Worker-local received watermark is diagnostic only. Outbound bases are
     // captured from stage-owner application when each operation is queued.
@@ -1136,6 +1279,19 @@ fn run_loop(
         // Attribute IDs are registered by the stage owner before prediction;
         // send their queued prefix before allocating IDs for coalesced transforms.
         if !flush_outbound_attributes(&mut socket, commit_gate, synced, journal) { break; }
+        if let Some(embedded) = embedded {
+            let mut failed = false;
+            if synced.load(Ordering::Acquire) {
+                for _ in 0..32 {
+                    let request = embedded.lock().ok().and_then(|mut operations| {
+                        operations.progress(applied_seq.load(Ordering::Acquire)); operations.next_outbound()
+                    });
+                    let Some(request) = request else { break; };
+                    if socket.send(tungstenite::Message::Binary(request.encode_to_vec().into())).is_err() { failed = true; break; }
+                }
+            }
+            if failed { break; }
+        }
         if !flush_outbound(
             &mut socket,
             outbound,
@@ -1167,6 +1323,16 @@ fn run_loop(
         progress_commit(commit_gate, journal, applied_seq, synced, inbound,
             outbound, outbound_creates, outbound_set_active, commit_origin, token, session_id);
 
+        // Reliable scene traffic gets first service. Presence has an independent
+        // 25 Hz ceiling, including controls, below Core's 30 Hz pose budget.
+        if synced.load(Ordering::Acquire) && last_presence.elapsed() >= Duration::from_millis(40) {
+            let frame = presence.outbound.lock().ok().and_then(|mut queue| queue.pop_front());
+            if let Some(frame) = frame {
+                if socket.send(tungstenite::Message::Text(frame.to_string().into())).is_err() { break; }
+                last_presence = std::time::Instant::now();
+            }
+        }
+
         if stop_rx.try_recv().is_ok() {
             debug!(session_id, "collab thread stopping");
             let _ = socket.close(None);
@@ -1175,8 +1341,23 @@ fn run_loop(
 
         match socket.read() {
             Ok(msg) => {
+                if let tungstenite::Message::Text(text) = &msg {
+                    if let Some(embedded) = embedded
+                        && let Ok(frame) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                        && frame["type"] == "collaboration.handshake"
+                        && let (Some(membership), Some(epoch)) = (frame["membership_id"].as_str(), frame["epoch"].as_str())
+                        && let Ok(mut operations) = embedded.lock() { operations.set_epoch(membership, epoch); }
+                    if !queue_presence_text(presence, text.as_str()) {
+                        push_event(events, CollabEvent::Error { code: "presence_overflow".into(), message: "Invalid or oversized collaboration control traffic".into() });
+                        break;
+                    }
+                    continue;
+                }
                 if let tungstenite::Message::Binary(data) = &msg
                     && let Ok(base) = BaseMessage::decode(data.as_ref()) {
+                    if let Some(embedded) = embedded
+                        && let Ok(metadata) = crate::embedded::EnvelopeMetadata::decode(data.as_ref())
+                        && embedded.lock().is_ok_and(|mut operations| operations.observe(&base, &metadata)) { continue; }
                     if let Some(base_message::Payload::SetPrimAttributesAck(ack)) = &base.payload {
                         queue_attribute_ack(&base, ack, commit_gate, inbound, synced);
                         continue;
@@ -1215,6 +1396,9 @@ fn run_loop(
     // Close attribute admission before archiving queues. The commit gate
     // recheck ensures an edit either precedes this cleanup or is rejected.
     synced.store(false, Ordering::Release);
+    if let Some(embedded) = embedded && let Ok(mut operations) = embedded.lock() {
+        operations.progress(applied_seq.load(Ordering::Acquire)); operations.disconnect();
+    }
     // A lost acknowledgement is indeterminate, even for set-active: replaying
     // it could overwrite a newer peer edit. Preserve evidence without resending.
     let indeterminate = {
@@ -1235,6 +1419,24 @@ fn run_loop(
         let unsent = std::mem::take(&mut gate.outbound_attributes);
         gate.archived_attributes.extend(unsent);
     }
+}
+
+fn queue_presence_text(presence: &PresenceQueues, text: &str) -> bool {
+    // Rosters contain up to 128 participants, and are larger than a single
+    // 4 KiB pose. Keep a distinct bounded receive budget for those snapshots.
+    if text.len() > 128 * 1024 { return false; }
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+    if !matches!(frame.get("type").and_then(serde_json::Value::as_str),
+        Some("collaboration.handshake" | "presence.roster" | "presence.pose" | "presence.result")) { return true; }
+    let Ok(mut queue) = presence.inbound.lock() else { return false };
+    while queue.len() >= 256 || queue.iter().map(|value| value.to_string().len()).sum::<usize>() + text.len() > 512 * 1024 {
+        // Only transient pose samples are droppable. A missing handshake or
+        // roster would leave the host with an incorrect membership lifecycle.
+        let Some(index) = queue.iter().position(|value| value["type"] == "presence.pose") else { return false };
+        queue.remove(index);
+    }
+    queue.push_back(frame);
+    true
 }
 
 fn flush_outbound_attributes(
@@ -1498,6 +1700,14 @@ fn handle_msg(
         return;
     };
     let request_id = base.request_id;
+    let metadata = crate::embedded::EnvelopeMetadata::decode(data.as_ref()).unwrap_or_default();
+    let envelope = |seq, path, kind| {
+        let mut edit = crate::client::envelope(seq, path, kind);
+        edit.request_id = request_id;
+        edit.origin_membership_id = metadata.origin_membership_id.clone();
+        edit.epoch = metadata.epoch.clone();
+        edit
+    };
     // Diagnostic receipt watermark only; it is never an outbound authored base.
     let server_seq = base.server_seq;
     let adopt_seq = |base_seq: &mut u64| {
@@ -1526,7 +1736,7 @@ fn handle_msg(
             let prim_path = update.prim_path;
             let kind = match update.transform {
                 Some(transform_update::Transform::Matrix(m)) => {
-                    RemoteEditKind::Matrix(usd_from_wire(&m))
+                    RemoteEditKind::Matrix(if metadata.epoch.is_empty() { usd_from_wire(&m) } else { usd_from_embedded_wire(&m) })
                 }
                 Some(transform_update::Transform::Seperate(s)) => {
                     let v = |opt: Option<crate::proto::Vector3>, dflt: [f64; 3]| {
@@ -1562,7 +1772,11 @@ fn handle_msg(
             let prim_path = join_prim_path(&bc.parent_path, &bc.prim_name);
             // The optional world-space placement (converted from the wire
             // convention for the matrix variant). Shared by every prim kind.
-            let world = world_from_broadcast(bc.world_transform);
+            let world = if metadata.epoch.is_empty() { world_from_broadcast(bc.world_transform) }
+                else { match bc.world_transform {
+                    Some(create_prim_broadcast::WorldTransform::Matrix(m)) => Some(RemoteWorldTransform::Matrix(usd_from_embedded_wire(&m))),
+                    other => world_from_broadcast(other),
+                } };
             let kind = if ptype == PrimType::Ref {
                 // A typeless reference/payload prim. Without a reference path
                 // there is nothing to compose, so drop it defensively.
@@ -1752,7 +1966,59 @@ fn remote_edit_bytes(edit: &RemoteEdit) -> usize {
 
 fn envelope(server_seq: u64, prim_path: String, kind: RemoteEditKind) -> RemoteEdit {
     static NEXT_DELIVERY: AtomicU64 = AtomicU64::new(1);
-    RemoteEdit { server_seq, prim_path, kind, delivery_id: NEXT_DELIVERY.fetch_add(1, Ordering::Relaxed) }
+    RemoteEdit { server_seq, prim_path, kind, delivery_id: NEXT_DELIVERY.fetch_add(1, Ordering::Relaxed),
+        request_id:0, origin_membership_id:String::new(), epoch:String::new() }
+}
+
+fn embedded_path(path: &str, parent: bool) -> bool {
+    path.len() <= 4096 && ((parent && path == "/World") || path.starts_with("/World/"))
+        && path.split('/').skip(1).all(|part| !part.is_empty() && part != "." && part != ".."
+            && part.chars().all(|c| c == '_' || c.is_alphanumeric()))
+}
+fn finite_transform(value: &RemoteWorldTransform) -> bool {
+    let valid = |values: &[f64]| values.iter().all(|v| v.is_finite() && v.abs() <= 1e12);
+    match value {
+        RemoteWorldTransform::Matrix(matrix) => valid(matrix) && matrix[3] == 0.0 && matrix[7] == 0.0 && matrix[11] == 0.0 && matrix[15] == 1.0,
+        RemoteWorldTransform::Separate { translation, rotation_deg, scale } => valid(translation) && valid(rotation_deg) && valid(scale),
+    }
+}
+fn embedded_matrix(value: RemoteWorldTransform) -> UsdMat4 {
+    match value {
+        RemoteWorldTransform::Matrix(matrix) => matrix,
+        RemoteWorldTransform::Separate { translation, rotation_deg, scale } => {
+            let [rx, ry, rz] = rotation_deg.map(f64::to_radians);
+            glam::DMat4::from_scale_rotation_translation(glam::DVec3::from_array(scale),
+                glam::DQuat::from_euler(glam::EulerRot::ZYX, rz, ry, rx), glam::DVec3::from_array(translation)).to_cols_array()
+        }
+    }
+}
+fn embedded_wire_from_usd(matrix: UsdMat4) -> crate::proto::Matrix4dTransform {
+    // Reuse the field builder after cancelling its legacy 3x3 transpose.
+    let mut legacy = matrix;
+    for (a,b) in [(1,4),(2,8),(6,9)] { legacy.swap(a,b); }
+    wire_from_usd(legacy)
+}
+fn usd_from_embedded_wire(matrix: &crate::proto::Matrix4dTransform) -> UsdMat4 {
+    let mut usd = usd_from_wire(matrix);
+    for (a,b) in [(1,4),(2,8),(6,9)] { usd.swap(a,b); }
+    usd
+}
+
+#[cfg(test)]
+mod embedded_matrix_tests {
+    use super::*;
+    #[test]
+    fn embedded_matrix_rows_preserve_rotation_and_nonuniform_axis_scale() {
+        let matrix = embedded_matrix(RemoteWorldTransform::Separate {
+            translation:[3.0,4.0,5.0], rotation_deg:[0.0,90.0,0.0], scale:[2.0,3.0,4.0] });
+        let wire = embedded_wire_from_usd(matrix);
+        assert!((wire.m02 + 2.0).abs() < 1e-12);
+        assert!((wire.m20 - 4.0).abs() < 1e-12);
+        assert_eq!([wire.m30,wire.m31,wire.m32], [3.0,4.0,5.0]);
+        assert_eq!(usd_from_embedded_wire(&wire), matrix);
+        // Legacy editor conversion has its own established wire convention.
+        assert_ne!(wire_from_usd(matrix).m02, wire.m02);
+    }
 }
 
 fn invalid_envelope(inbound: &Mutex<VecDeque<RemoteEdit>>, seq: u64, reason: &str) {

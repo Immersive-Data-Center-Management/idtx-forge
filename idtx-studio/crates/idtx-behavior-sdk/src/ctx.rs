@@ -21,6 +21,20 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// Bounded asynchronous Core lifecycle commands (`multiplayer` capability).
+    /// Requests run outside behavior hooks; poll their tickets on later frames.
+    #[must_use]
+    pub fn multiplayer(&self) -> crate::multiplayer::Multiplayer {
+        crate::multiplayer::Multiplayer::current()
+    }
+
+    /// Target-aware edits: local targets require `stage_edit`, while shared
+    /// targets require `multiplayer` and independently checked Core permissions.
+    #[must_use]
+    pub fn scene_edit(&self) -> crate::scene_edit::SceneEdit {
+        crate::scene_edit::SceneEdit::current()
+    }
+
     /// Build the context for the current hook by asking the host which
     /// entity the behavior is attached to.
     #[must_use]

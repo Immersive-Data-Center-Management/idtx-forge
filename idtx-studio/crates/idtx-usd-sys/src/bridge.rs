@@ -978,6 +978,9 @@ pub mod ffi {
             options: &PackagingOptionsRaw,
         ) -> Result<PackageResultRaw>;
         fn open_stage(path: &str, load_payloads: bool) -> Result<UniquePtr<StageHandle>>;
+        fn clone_private_stage(stage: &StageHandle) -> Result<UniquePtr<StageHandle>>;
+        fn set_embedded_payload(stage: Pin<&mut StageHandle>, mount: &str, layer: &str, root: &str) -> Result<()>;
+        fn set_session_active(stage: Pin<&mut StageHandle>, path: &str, active: bool) -> Result<()>;
         /// Opens `path` as the root layer with `session_layer_text` composed in
         /// as the stage's strongest (session) layer, via the 3-arg
         /// `UsdStage::Open(root, session, loadset)`. Empty text opens with an

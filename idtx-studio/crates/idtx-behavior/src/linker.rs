@@ -24,6 +24,8 @@ use crate::stage_access::HostState;
 mod curves;
 #[path = "point_instancer_linker.rs"]
 mod point_instancer;
+#[path = "multiplayer_linker.rs"]
+mod multiplayer;
 
 /// Upper bound on the arc-cast polyline sample buffer the host will allocate for
 /// a guest `idtx_arc_cast` call. The guest supplies the requested capacity, so it
@@ -38,6 +40,7 @@ pub fn build_linker(
     caps: Capabilities,
 ) -> Result<Linker<HostState>, wasmtime::Error> {
     let mut linker = Linker::new(engine);
+    if caps.multiplayer || caps.stage_edit { multiplayer::link(&mut linker, caps)?; }
     if caps.scene_query { curves::link(&mut linker)?; }
 
     // -- always linked: log, time, entity_self --------------------

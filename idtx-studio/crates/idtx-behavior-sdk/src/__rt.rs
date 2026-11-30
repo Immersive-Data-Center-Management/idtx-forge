@@ -26,6 +26,10 @@ use crate::result::Result;
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "idtx")]
 unsafe extern "C" {
+    // Typed Core lifecycle, with opaque per-instance tickets (multiplayer).
+    pub fn idtx_multiplayer_request(json: *const u8, len: u32, ticket: *mut u64) -> u32;
+    pub fn idtx_scene_edit_request(json: *const u8, len: u32, ticket: *mut u64) -> u32;
+    pub fn idtx_multiplayer_poll(ticket: u64, body: *mut u8, cap: u32, result: *mut u8) -> u32;
     pub fn idtx_relationship_targets(entity: u64, name: *const u8, name_len: u32, out: *mut u8, capacity: u32, result: *mut u8) -> u32;
     pub fn idtx_curve_length(entity: u64, index: u32, out: *mut u8) -> u32;
     pub fn idtx_curve_samples(entity: u64, index: u32, space: u32, distances: *const u8, count: u32, out: *mut u8) -> u32;

@@ -365,6 +365,10 @@ pub struct WidgetElement {
     /// left at its `(0,0)` default — the rasterizer then falls back to
     /// namespace-order layout for this element.
     pub position: Option<[f32; 2]>,
+    /// Button width/height from `idtx:widget:size`, as fractions of the panel's
+    /// raster dimensions. Each nonpositive or nonfinite axis keeps its automatic
+    /// layout extent; `None` keeps both. Radial buttons use their sector geometry.
+    pub size: Option<[f32; 2]>,
     /// Paint/stacking order from `idtx:widget:order` (higher draws on top).
     pub order: i32,
     /// `idtx:widget:fontFamily` — named font family to render text in. `None`
@@ -394,7 +398,7 @@ impl Default for WidgetElement {
         Self { kind: WidgetElementKind::Label, path: String::new(), depth: 0,
             parent_layout: WidgetLayout::Column, layout: WidgetLayout::Column,
             radial: Default::default(), opacity: 1.0, text: String::new(),
-            color: [1.0; 3], value: 0.0, position: None, order: 0,
+            color: [1.0; 3], value: 0.0, position: None, size: None, order: 0,
             font_family: None, font_size: None, enabled: true, image_path: None }
     }
 }
