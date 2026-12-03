@@ -1,0 +1,236 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    customLayerData = {
+        dictionary idtx = {
+            string displayName = "Conductor - Lobby"
+            string schemaVersion = "1"
+            token stageKind = "level"
+        }
+    }
+)
+
+# The lobby queries the catalogs only after successful login.
+def Xform "World" (prepend references = @../assets/room.usda@</World>)
+{
+    def IdtxWidgetPanel "Console" (prepend apiSchemas = ["IdtxBehaviorAPI"])
+    {
+        double3 xformOp:translate = (0, 1.5, -2.8)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float2 idtx:widget:size = (3.0, 2.1)
+        int2 idtx:widget:resolution = (1536, 1075)
+        uniform token idtx:widget:billboard = "none"
+        uniform token idtx:widget:space = "world"
+        token idtx:behavior:kind = "runtime"
+        bool idtx:behavior:ship = true
+        string idtx:behavior:name = "conductor_lobby"
+        string idtx:behavior:version = "0.1.0"
+        string idtx:behavior:uuid = "conductor-desktop-lobby-v1"
+        asset idtx:behavior:source = @../behaviors/lobby.rs@
+        uniform token[] idtx:behavior:capabilities = ["widget", "stage_edit", "multiplayer", "auth_write", "level_control"]
+        def IdtxWidgetLabel "Title"
+        {
+            string idtx:widget:text = "MULTIPLAYER LOBBY"
+            float idtx:widget:fontSize = 38
+            float2 idtx:widget:position = (0.04, 0.025)
+        }
+        def IdtxWidgetButton "CreateStage"
+        {
+            string idtx:widget:label = "Create NEW stage + session"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.105)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Refresh"
+        {
+            string idtx:widget:label = "Refresh catalogs"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.105)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Logout"
+        {
+            string idtx:widget:label = "Sign out"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.79, 0.105)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetLabel "StagesTitle"
+        {
+            string idtx:widget:text = "START A SESSION FROM AN ELIGIBLE STAGE"
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.2)
+        }
+        def IdtxWidgetLabel "SessionsTitle"
+        {
+            string idtx:widget:text = "JOIN AN EXISTING RUNTIME SESSION"
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.53, 0.2)
+        }
+        def IdtxWidgetFieldString "StageLabel0"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.04, 0.29)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Stage0"
+        {
+            string idtx:widget:label = "Start session 1"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.335)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "SessionLabel0"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.53, 0.29)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Session0"
+        {
+            string idtx:widget:label = "Join session 1"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.335)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "StageLabel1"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.04, 0.41)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Stage1"
+        {
+            string idtx:widget:label = "Start session 2"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.455)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "SessionLabel1"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.53, 0.41)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Session1"
+        {
+            string idtx:widget:label = "Join session 2"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.455)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "StageLabel2"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.04, 0.53)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Stage2"
+        {
+            string idtx:widget:label = "Start session 3"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.575)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "SessionLabel2"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.53, 0.53)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Session2"
+        {
+            string idtx:widget:label = "Join session 3"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.575)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "StageLabel3"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.04, 0.65)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Stage3"
+        {
+            string idtx:widget:label = "Start session 4"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.695)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "SessionLabel3"
+        {
+            string idtx:widget:value = "(loading)"
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.53, 0.65)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Session3"
+        {
+            string idtx:widget:label = "Join session 4"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.695)
+            float2 idtx:widget:size = (0.4, 0)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "StagesPrevious"
+        {
+            string idtx:widget:label = "Previous stages"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.785)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "StagesNext"
+        {
+            string idtx:widget:label = "Next stages"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.28, 0.785)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "SessionsPrevious"
+        {
+            string idtx:widget:label = "Previous sessions"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.785)            
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "SessionsNext"
+        {
+            string idtx:widget:label = "Next sessions"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.77, 0.785)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "Pages"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.04, 0.858)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Status"
+        {
+            string idtx:widget:value = "Loading the Core catalogs..."
+            float idtx:widget:fontSize = 23
+            float2 idtx:widget:position = (0.04, 0.927)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+    }
+}
+

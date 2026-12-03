@@ -1,0 +1,354 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    customLayerData = {
+        dictionary idtx = {
+            string displayName = "Conductor - Login"
+            string schemaVersion = "1"
+            token stageKind = "level"
+        }
+    }
+)
+
+# Opening/cooking this screen performs no login or network join.
+def Xform "World" (prepend references = @../assets/room.usda@</World>)
+{
+    def IdtxWidgetPanel "Console" (prepend apiSchemas = ["IdtxBehaviorAPI"])
+    {
+        double3 xformOp:translate = (0, 1.5, -2.8)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float2 idtx:widget:size = (3.0, 2.1)
+        int2 idtx:widget:resolution = (1536, 1075)
+        uniform token idtx:widget:billboard = "none"
+        uniform token idtx:widget:space = "world"
+        token idtx:behavior:kind = "runtime"
+        bool idtx:behavior:ship = true
+        string idtx:behavior:name = "conductor_login"
+        string idtx:behavior:version = "0.1.0"
+        string idtx:behavior:uuid = "conductor-desktop-login-v1"
+        asset idtx:behavior:source = @../behaviors/login.rs@
+        uniform token[] idtx:behavior:capabilities = ["widget", "stage_edit", "net", "auth_write", "level_control"]
+        def IdtxWidgetLabel "Title"
+        {
+            string idtx:widget:text = "CONDUCTOR  /  DESKTOP MULTIPLAYER"
+            float idtx:widget:fontSize = 38
+            float2 idtx:widget:position = (0.04, 0.025)
+        }
+        def IdtxWidgetLabel "Subtitle"
+        {
+            string idtx:widget:text = "Sign in to your local IDTX Core with the on-screen keyboard."
+            float idtx:widget:fontSize = 24
+            float2 idtx:widget:position = (0.04, 0.09)
+        }
+        def IdtxWidgetButton "Username"
+        {
+            string idtx:widget:label = "Edit username"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.16)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "UsernameValue"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 28
+            float2 idtx:widget:position = (0.27, 0.16)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Password"
+        {
+            string idtx:widget:label = "Edit password"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.24)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "PasswordValue"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 28
+            float2 idtx:widget:position = (0.27, 0.24)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Field"
+        {
+            string idtx:widget:value = "Editing: USERNAME"
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.34)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "KeyboardPage"
+        {
+            string idtx:widget:label = "Letters / CAPITALS / symbols"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.51, 0.34)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetLabel "KeyboardHelp"
+        {
+            string idtx:widget:text = "Click a key below. [space] inserts a space; no credentials are saved."
+            float idtx:widget:fontSize = 22
+            float2 idtx:widget:position = (0.04, 0.41)
+        }
+        def IdtxWidgetFieldString "Key0"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.045, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key1"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.1575, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key2"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.27, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key3"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.3825, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key4"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.495, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key5"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.6075, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key6"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.72, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key7"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.8325, 0.465)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key8"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.045, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key9"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.1575, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key10"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.27, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key11"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.3825, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key12"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.495, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key13"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.6075, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key14"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.72, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key15"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.8325, 0.545)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key16"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.045, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key17"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.1575, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key18"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.27, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key19"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.3825, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key20"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.495, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key21"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.6075, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key22"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.72, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key23"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.8325, 0.625)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key24"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.045, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key25"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.1575, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key26"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.27, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key27"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.3825, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key28"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.495, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key29"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.6075, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key30"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.72, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "Key31"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 32
+            float2 idtx:widget:position = (0.8325, 0.705)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Backspace"
+        {
+            string idtx:widget:label = "Backspace"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.81)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Clear"
+        {
+            string idtx:widget:label = "Clear field"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.27, 0.81)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Login"
+        {
+            string idtx:widget:label = "Sign in"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.53, 0.81)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Cancel"
+        {
+            string idtx:widget:label = "Cancel"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.76, 0.81)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "Status"
+        {
+            string idtx:widget:value = "Choose username and password fields to enter your credentials."
+            float idtx:widget:fontSize = 24
+            float2 idtx:widget:position = (0.04, 0.91)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+    }
+}
+

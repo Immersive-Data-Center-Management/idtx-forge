@@ -1,0 +1,146 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+    customLayerData = {
+        dictionary idtx = {
+            string displayName = "Conductor - Shared Workspace"
+            string schemaVersion = "1"
+            token stageKind = "level"
+        }
+    }
+)
+
+# This file is local. Only explicit join installs the transient shared payload.
+def Xform "World" (prepend references = @../assets/room.usda@</World>)
+{
+    # Protected, empty, identity mount holder: never author payload content here.
+    def Xform "Shared"
+    {
+        custom bool idtx:multiplayer:mount = true
+    }
+    def IdtxWidgetPanel "Console" (prepend apiSchemas = ["IdtxBehaviorAPI"])
+    {
+        double3 xformOp:translate = (0, 1.5, -2.8)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        float2 idtx:widget:size = (3.0, 2.1)
+        int2 idtx:widget:resolution = (1536, 1075)
+        uniform token idtx:widget:billboard = "none"
+        uniform token idtx:widget:space = "world"
+        token idtx:behavior:kind = "runtime"
+        bool idtx:behavior:ship = true
+        string idtx:behavior:name = "conductor_workspace"
+        string idtx:behavior:version = "0.1.0"
+        string idtx:behavior:uuid = "conductor-desktop-workspace-v1"
+        asset idtx:behavior:source = @../behaviors/workspace.rs@
+        uniform token[] idtx:behavior:capabilities = ["scene_query", "widget", "stage_edit", "multiplayer", "auth_write", "level_control"]
+        def IdtxWidgetLabel "Title"
+        {
+            string idtx:widget:text = "SHARED RUNTIME WORKSPACE"
+            float idtx:widget:fontSize = 38
+            float2 idtx:widget:position = (0.04, 0.035)
+        }
+        def IdtxWidgetLabel "SessionTitle"
+        {
+            string idtx:widget:text = "Core session:"
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.14)
+        }
+        def IdtxWidgetFieldString "Session"
+        {
+            string idtx:widget:value = ""
+            float idtx:widget:fontSize = 25
+            float2 idtx:widget:position = (0.04, 0.21)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetLabel "Instructions"
+        {
+            string idtx:widget:text = "WASD moves your local player. Move the mouse to look around."
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.33)
+        }
+        def IdtxWidgetLabel "Presence"
+        {
+            string idtx:widget:text = "Your desktop camera pose is synchronized only after joining."
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.4)
+        }
+        def IdtxWidgetLabel "Ownership"
+        {
+            string idtx:widget:text = "The floor, menu and player remain local. Core owns Shared content."
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.47)
+        }
+        def IdtxWidgetLabel "Persistence"
+        {
+            string idtx:widget:text = "Leaving keeps the persistent session available for other clients."
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.54)
+        }
+        def IdtxWidgetButton "PlaceCube"
+        {
+            string idtx:widget:label = "Place shared cube"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.69)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "MoveCube"
+        {
+            string idtx:widget:label = "Raise last cube"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.36, 0.69)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Avatars"
+        {
+            string idtx:widget:label = "Toggle peer visuals"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.68, 0.69)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Reconnect"
+        {
+            string idtx:widget:label = "Reconnect"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.04, 0.80)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetButton "Leave"
+        {
+            string idtx:widget:label = "Leave session / lobby"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.36, 0.80)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "Peers"
+        {
+            string idtx:widget:value = "Remote participants: 0"
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.04, 0.615)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetFieldString "AvatarState"
+        {
+            string idtx:widget:value = "Peer visuals: ON"
+            float idtx:widget:fontSize = 26
+            float2 idtx:widget:position = (0.53, 0.615)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+        def IdtxWidgetButton "Logout"
+        {
+            string idtx:widget:label = "Leave and sign out"
+            bool idtx:widget:enabled = true
+            float2 idtx:widget:position = (0.68, 0.80)
+            color3f idtx:widget:color = (0.13, 0.33, 0.49)
+        }
+        def IdtxWidgetFieldString "Status"
+        {
+            string idtx:widget:value = "Preparing the selected Core session..."
+            float idtx:widget:fontSize = 22
+            float2 idtx:widget:position = (0.04, 0.92)
+            color3f idtx:widget:color = (0.82, 0.93, 1)
+        }
+    }
+}
+

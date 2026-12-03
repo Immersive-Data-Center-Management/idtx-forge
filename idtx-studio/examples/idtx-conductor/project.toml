@@ -1,0 +1,27 @@
+# Open this file in Conductor. All source assets and behavior sources are local.
+version = 1
+name = "Conductor Desktop Multiplayer"
+default_stage = "levels/login.usda"
+start_level = "levels/login.usda"
+levels = ["levels/login.usda", "levels/lobby.usda", "levels/workspace.usda"]
+asset_roots = ["assets"]
+# The built-in desktop player is composed at /World/Player by preview/cook.
+
+[unit_scale]
+meters_per_unit = 1.0
+
+[build]
+extra_features = ["remote"]
+player_kind = "desktop"
+msaa = 4
+target_fps = 60
+
+[network]
+allow = true
+allowed_hosts = ["localhost"]
+# Loopback access is deliberately explicit; an allowlist alone does not allow it.
+private_hosts = ["localhost"]
+# Credential sharing is restricted to the exact Core origin. No token is saved.
+auth_origins = ["http://localhost:8080"]
+max_response_mb = 1
+max_asset_mb = 64
