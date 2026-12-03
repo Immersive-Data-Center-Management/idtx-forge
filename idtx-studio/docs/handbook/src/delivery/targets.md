@@ -144,6 +144,19 @@ Without the macOS toolchain/signing credentials, a build can leave an **unsigned
 
 Hand tracking is an explicit project opt-in. Test its permission prompt, actual recognized inputs, gaze/pointer interaction, transitions and re-entry after suspension. The WASM host uses interpretation on visionOS, so measure script cost on the physical device with realistic entity counts.
 
+Current packages discover the cooked `built-in/` resource tree beside the app
+executable, including on visionOS. Keep that payload with the app so player and
+controller references resolve after installation. A relocated package should
+not depend on an authoring checkout. An explicit `IDTX_BUILTIN_DIR` override,
+when used in development, names the directory **containing** `built-in/`, not
+the tree itself.
+
+For multiplayer device testing, use a Core address reachable from that device;
+`localhost` refers to the headset itself. Check the supplied runtime's remote
+support, exact-origin policy, join readiness, tracked head placement, leave and
+reconnect on each target. Desktop multiplayer success does not establish the
+device networking/tracking path.
+
 ## Tune visual cost and record acceptance
 
 Device `texture_quality` accepts `full_resolution`, `authoring` (2048-edge cap) or `inspector` (1024-edge cap), with mipmaps. Device targets default to `authoring`; desktop/PCVR use full-resolution runtime defaults. This changes runtime texture decoding, rather than performing an offline compression pipeline.

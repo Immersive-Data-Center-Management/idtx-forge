@@ -47,6 +47,12 @@ The desktop Runtime normally sits beside Conductor in the Windows distribution, 
 
 If the SDK directory or target Runtime is absent, obtain a complete compatible authoring distribution from your supplier. A payload-only cook result means the target player was not packaged. The [compatibility map](appendices/implementation-map.md) explains what each supplied component enables. [Target preparation](delivery/targets.md) covers Android SDK/JDK and Apple tools needed later for headset packaging.
 
+For [multiplayer](composition/multiplayer.md), also obtain remote-enabled
+Conductor and target runtimes with runtime authoring support, plus a compatible
+IDTX Core server/account. Configure the reachable origin, network policy and
+capability grants in the experience. A current ABI-3 SDK may import symbols an
+older ABI-3 Runtime lacks, so update the distribution together and recompile.
+
 ## Create a writable example project
 
 The [complete example](example/index.md) offers three equivalent choices: copy the supplied project directory, reconstruct it with the optional Python extractor, or save the full Markdown listings. Choose a **new** destination rather than merging over existing authoring work.

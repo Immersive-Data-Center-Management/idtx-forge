@@ -29,7 +29,7 @@ Some distributions also contain Inspector or Poser. They are optional stage insp
 
 **Project TOML** contains stage-independent settings: levels, startup and transfer stages, player selection, shared layers, spawn prototype registrations, units, network policy, behavior limits and build settings. The separate input_map.toml maps physical input to logical actions.
 
-**Runtime state** contains behavior instance fields, current input, physics state, highlights, temporary drawings and carried transition values. Runtime stage edits write in-memory USD opinions so the scene and other systems observe them. These edits do not save a revised source asset to disk.
+**Runtime state** contains behavior instance fields, current input, physics state, highlights, temporary drawings and carried transition values. Local runtime stage edits write in-memory USD opinions so the scene and other systems observe them. These edits do not save a revised source asset to disk. In a multiplayer workspace, shared content instead belongs to the Core session and follows its persistence policy; participant poses remain transient.
 
 ```mermaid
 flowchart TB
@@ -58,5 +58,21 @@ Signal Room uses metres, Y-up and source content under /World. Reusable assets d
 A behavior attachment combines source module, runtime/editor kind, capability grants, authored JSON context and input declarations. Context stays fixed during a hook; a valid authored context edit reattaches at reconciliation, resets instance fields and reruns initialization. Bind scene objects through USD relationships when composition must remap their targets. Their snapshots update after composition changes; code must refresh its own cached binding when appropriate. The [agent guide](reference/agent-guide.md) and [host reference](reference/behavior-host.md) define these contracts; the [complete example](example/index.md) shows the matching Rust, USD and TOML files.
 
 Named animation clips can own a target subtree independently of the containing timeline. Play/Pause/Seek acquire that ownership, Stop rewinds it, and Release restores the containing timeline. Settled playback status and lifecycle events describe application outcomes. Events post deferred messages to composed relationship targets; a receiver can request playback without either behavior knowing an absolute source-stage path. [The animation exercise](tutorial/06-animation-and-routing.md) follows this flow.
+
+## Add a shared scene inside the local experience
+
+The [multiplayer workflow](composition/multiplayer.md) keeps the player, camera,
+input and behavior controller in the local workspace. The host mounts one
+Core-authoritative scene in an authored empty holder. `ctx.multiplayer()`
+manages discovery, membership and transient presence; `ctx.scene_edit()` routes
+supported edits by the target's local/shared ownership. A ticket acknowledges
+admission; successful shared creation additionally waits for Core acceptance,
+replica application and usable local projection.
+
+`StageEdit` remains the local session-layer interface. Its prepared prototype
+spawns can initialize local behaviors; shared payloads are data-only and use
+Core's catalog/permission contract. Named events do not cross clients.
+`animations().asset_on()` can sample an eligible shared asset locally without
+moving its authoritative placement or synchronizing a peer playhead.
 
 **Next:** [Prepare the development environment](setup.md).

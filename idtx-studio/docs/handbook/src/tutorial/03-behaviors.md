@@ -132,6 +132,12 @@ self.base = Transform::from_matrix(parent_world.inverse() * beacon.world_matrix(
 
 The initial world transform comes from hydrated USD content. Deriving the local transform from parent and child world matrices avoids relying on a guest-written local ECS transform. `Transform::from_matrix` decomposes positive TRS transforms as used by this sample; avoid introducing shear into this simple animation.
 
+The current SDK also provides `beacon.parent_relative_matrix()` for that
+factorization. Prefer it when adapting the behavior to arbitrary roots or
+unit/up-axis conventions: `parent_world_matrix()` accounts for the stage basis
+even when the prim has no namespace parent. See
+[coordinate-safe transform reads](../reference/behavior-sdk.md#entities-and-transforms).
+
 The contract requires exactly one live target. Missing, empty, invalid, unloaded, unresolved and truncated relationships are different outcomes; the reference explains each. Relative named-child queries remain useful for fixed internal asset structure. A relationship can bind the same behavior to a different authored object without changing Rust source. This example resolves once at startup. To follow live relationship edits, read the updated snapshot/revision and refresh the stored target; an authored relationship change does not itself update a Rust field.
 
 ## Animate through the session layer

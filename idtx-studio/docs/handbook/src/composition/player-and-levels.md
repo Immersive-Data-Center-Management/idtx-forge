@@ -125,7 +125,19 @@ Referencing the same player USD into each level shares authored definitions, but
 
 Examples of suitable persistent state are a visited-lab flag, an unlock count or a chosen option. World entities and cached handles belong to their session. Reacquire entity handles when a new level starts; do not carry one level's entity ID into another.
 
-`idtx:playerRole = "local"` marks the locally driven pawn; other role values are authority gates used by behavior attachment. These role tokens do not by themselves implement network multiplayer. Keep this tutorial's player local.
+`idtx:playerRole = "local"` marks the locally driven pawn; other role values are
+authority gates used by behavior attachment. Local/unowned bindings can run;
+remote-pawn bindings are skipped, and server-pawn bindings require
+`idtx:behavior:serverAuthoritative = true`. These tokens do not establish a
+Core membership or grant shared edit permission.
+
+For [multiplayer](multiplayer.md), keep the player local and join shared content
+under a separate holder. Carry the selected Core origin/session ID to the
+destination, then let its local coordinator join and activate presence after
+readiness. Leave while that coordinator is still live before travelling away.
+The supplied desktop head is `/World/Player/Head/Camera`; the XR head is
+`/World/Player/Camera`. Presence publishes the selected head entity, while peer
+presentation is a host-owned local capsule without another input/camera rig.
 
 ## Optional controller overrides
 

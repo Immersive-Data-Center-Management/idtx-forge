@@ -1,6 +1,39 @@
 # Handbook validation record
 
-The SDK/API edition was refreshed on **23 November 2026** against implementation revision `08c7fb0`, for a developer with packaged Conductor, a matching SDK/Runtime and this book. Project schema: **1**; runtime manifest schema: **2**; guest ABI: **3**. That refresh covers relationships, curves, context reattachment, modal/source-specific input, widgets and named clip playback/status/events. No engine source checkout or engine test helper is a reader prerequisite.
+The current handbook was refreshed on **3 December 2026** against implementation
+revision `4fbce9a`, for a developer with packaged Conductor, a matching
+SDK/Runtime and this book. Project schema: **1**; runtime manifest schema: **2**;
+guest ABI: **3**. No engine source checkout or engine test helper is a reader
+prerequisite. Earlier evidence below retains its original review date.
+
+## API, multiplayer and feature refresh — 3 December 2026
+
+The review covers Core lifecycle/catalog/presence APIs, target-aware scene
+editing, local/shared authority, readiness and recovery; reference/payload
+spawning and callback reservations; parent-relative/basis transforms;
+asset-timeline playback and command feedback; PointInstancer placement/mask/
+opacity; widget sizing, precision, captions/images and attachment frames;
+desktop keyboard mappings, scene navigation, runtime source stripping and
+packaged built-in resource discovery. The new
+[multiplayer chapter](../composition/multiplayer.md) and updated SDK/host/agent
+references describe the same current contracts.
+
+| Check | Evidence and scope |
+|---|---|
+| Handbook consistency | `python3 tools/check_book.py` passed: **38 Markdown files**, valid local links/anchors, **21 matching project listings**, balanced fences and complete navigation. |
+| Portable project | `python3 tools/create_example.py --check` passed: all **13 Signal Room files** match their complete listings, including the updated agent contract. |
+| Rust examples | **32 complete Rust blocks** from the SDK, widgets, agent guide, multiplayer chapter and payload-spawn exercise passed native `cargo check` and release `wasm32-unknown-unknown` compilation with **Rust 1.96.1** against the current SDK. Temporary crates used the generated author-module/no_std wrapper pattern. |
+| TOML examples | All **7 TOML blocks** in those five pages parsed with Python's TOML parser. |
+| Implementation review | Public signatures/import grants, native error behavior, local/shared dispatch, Core compatibility/mode checks, protected mounts, presence pacing, and deferred completion paths were checked against the current source. |
+
+The Rust checks establish signatures/types and guest compilation. They do not
+execute hooks, verify a binding's live host imports, join Core, exercise USD
+projection or prove device rendering. This refresh did not run a live
+Conductor/VS Code UI tour, two-client server acceptance, native USD/GPU suites
+or physical-headset tests. Follow the chapter's two-client sequence and the
+[testing boundaries](../testing.md) with the installed distribution. SDK unit,
+packaging, composition and screenshot evidence below belongs to the earlier
+reviews, not this refresh.
 
 ## Behavior authoring guidance update — 26 November 2026
 
@@ -22,6 +55,10 @@ The [shared Rust module exercise](../tutorial/07-shared-modules.md) adds two beh
 These checks establish module resolution, shared-source rebuilds, guest compilation, composition and documentation consistency. VS Code completion/navigation and visible rotation/speed changes still require the interactive checkpoints in the exercise; they were not exercised by this validation.
 
 ## SDK/API edition checks — 23 November 2026
+
+This earlier review used implementation revision `08c7fb0` and covered
+relationships, curves, context reattachment, modal/source-specific input,
+widgets and named clip playback/status/events.
 
 | Check | Evidence and scope |
 |---|---|
@@ -63,6 +100,10 @@ Follow [testing](../testing.md) and the [interaction walkthrough](../tutorial/04
 - Conductor UI checks and runtime pointer/widget input with the intended player camera.
 - The cooked Hub → Lab → Hub round trip and carried state.
 - Runtime specimen spawning after enabling its layer and registry entry.
+- Local payload polling, callback/poll reservation handling and shared catalog payload readiness.
+- Core catalogs, mode/permission checks, two-client edits/presence, explicit reconnect and leave-before-logout/travel.
+- Parent-relative transforms across units/up-axis, asset-timeline placement preservation and shared presentation-only playback.
+- PointInstancer commit/mask/opacity behavior, widget sizing/images/precision and packaged physical-key input.
 - Named clip application/status, completion recovery, pause/release and retargeting during a real running session.
 - Radial/polygon hit clipping, background clicks, independent pointer sources and modal ownership.
 - Relocation and launch of the complete finished package without authoring paths.
@@ -72,4 +113,7 @@ A source compile, SDK staging test, USD composition or selected render does not 
 
 The delivered artifact is the complete Markdown book directory, including its example and images. See the [README](../../README.md) for optional HTML export and Mermaid integration.
 
-An optional mdBook HTML build was not run because mdBook is unavailable in the validation environment. The earlier SDK-packaging staging test passed; the API refresh changes documentation, examples and book-validation tooling.
+An optional mdBook HTML build was not run because mdBook is unavailable in the
+validation environment. The 3 December refresh changes handbook documentation,
+code examples and navigation; the earlier SDK-packaging staging result remains
+attributed to its original review above.

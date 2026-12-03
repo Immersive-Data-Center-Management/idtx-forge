@@ -19,6 +19,22 @@ flowchart LR
 
 Do not build a second world database in your behavior. Store small behavior state in Rust; use USD for scene structure, parameters, asset identity and authoring relationships.
 
+## Navigate and inspect composed content
+
+- The scene tree marks prims carrying `IdtxBehaviorAPI` with a code icon.
+  Select the prim and open its Behavior inspector for authoring/checks.
+- Right-click a prim for **Copy Path** or **Frame Selected** (`Numpad .`). These
+  navigation actions also work for referenced/read-only content.
+- Double-click a `Camera` prim to view through it without authoring a camera
+  transform. Authoring viewports display camera wireframe/frustum cues.
+- Click a relationship target in the Inspector to select/reveal its prim,
+  including nested reference/payload contents. A property target selects its
+  owning prim. Clip source/effective-source/target links use the same navigation.
+- The viewport purpose selector offers **Default**, **Guide**, **Proxy** and
+  **Render**. Default shows all purposes; the others include default-purpose
+  prims plus the selected purpose. Filtered tree rows remain visible but dimmed.
+  This view filter is separate from SDK ray-query purpose/collision masks.
+
 ## Choose a stable root and coordinate convention
 
 ```usda
@@ -56,6 +72,13 @@ def Xform "World"
 ```
 
 `defaultPrim` matters: a reference without a prim target composes the referenced layer's default prim. Root-level siblings outside `/World` do not become children of that reference automatically. `xformOpOrder` determines how authored transform operations compose. Keep a consistent transform stack, and use the SDK's local/world transform distinctions deliberately.
+
+For runtime pose reads, `Entity::parent_relative_matrix()` supplies the
+effective parent-local USD transform of hydrated content. Its companion
+`parent_world_matrix()` uses `scene().usd_to_world()` for a top-level prim,
+accounting for the stage's metre scale and up axis. Use these helpers rather
+than assuming render/XR world coordinates can be written directly as USD local
+transforms. See [transform contracts](../reference/behavior-sdk.md#entities-and-transforms).
 
 The `idtx` dictionary is layer metadata used for stage classification and display. It does not replace the USD prim hierarchy or the project registry. Avoid confusing a `stageKind = "level"` tag with registration in `project.toml`: you need both a valid stage and the correct project entry.
 
@@ -116,6 +139,28 @@ In Conductor, set **Spacing (m)**, reveal start/window, lateral offsets, floor n
 
 Changing geometry, composed placement or bake settings can make a bake stale. Preview and cooking reject stale curve placements and placements that now overlap loaded-scene geometry. Preview clearance and bake again with the intended settings before delivery; do not remove the stored bake signature to bypass validation. Runtime movement along a curve uses the SDK query and your own pose-ownership policy.
 
+## Author native PointInstancer pools
+
+Select a USD `PointInstancer` to inspect its prototypes, IDs, local arrays,
+effective masks, diagnostics and bounded geometry/memory report. Entry editing
+is paged. **Apply authored defaults** participates in normal Save/Undo; derived
+play values are read-only.
+
+To reuse a curve bake, first **Bake placements along curve**, then select its
+`Placements` output under **Use F2 baked placements** in the instancer panel.
+This copies native Xform placements into local instancer arrays. Re-baking the
+curve requires reimporting; it is not a live link. Singular/sheared transforms
+are rejected where they cannot be represented as TRS. Prototype assets remain
+ordinary USD dependencies.
+
+Behaviors can [replace bounded placements or visibility masks](../reference/behavior-sdk.md#bounded-pointinstancer-updates)
+through ticketed `stage_edit` transactions, or fade existing native IDs with
+frame-local `overlay` opacity. The runtime update bound is 4096 instances and
+256 prototypes; larger static DCC instancers can still load. Author
+`primvars:displayOpacity` as a constant one-element array or a vertex array
+parallel to placements. IDs are signed native identities, not prim paths or
+per-instance `Entity` handles.
+
 ## Give interactive geometry collision data
 
 Render geometry and interaction geometry are related but separate. A visible object does not automatically participate in every collision or interaction query. Apply the standard USD collision API and declare the IDTX query channels required by your experience. These schema tokens are recognized by Conductor and its supplied Runtime.
@@ -171,6 +216,12 @@ Use `UsdLux` lights and, for image-based lighting, a dome light with a resolvabl
 For authored animation, add stage time metadata and time samples on supported properties. Skeletal content uses USD skeleton/animation bindings. The **Animation clips** inspector on an `Xform` or `SkelRoot` now authors named clip declarations: **Add clip**, target/source selection, range, speed, loop, autoplay and channel, then **Apply clip**. Its **Play**, **Pause**, **Stop**, **Release** and time-code controls preview the same clip controller used by behaviors. **Release** returns its targets to the containing timeline; **Stop** retains clip ownership at the start pose. Invalid declarations and rejected commands appear in the inspector.
 
 The [complete animation/routing exercise](../tutorial/06-animation-and-routing.md) demonstrates clip authoring, behavior transport/status and completion events. Distinguish clip playback from a Rust behavior writing a transform every frame, and decide which system owns the pose. Cooking validates authored clip declarations before publishing.
+
+For an animated reference/payload below a collision-body placement root,
+`ctx.animations().asset_on(root)` controls its discovered composed timeline
+without moving the placement. This also supports local presentation of eligible
+shared assets; it does not synchronize playback with peers. See
+[asset timelines](../reference/behavior-sdk.md#asset-timeline-playback).
 
 Widgets are also stage-authored: a panel provides the surface and widget elements provide the 2D layout. They are useful for a lab's label and button, but a world-space label alone does not give it input handling. The [complete shared station](../example/usd-files.md) includes the panel and its button layout; the [interaction walkthrough](../tutorial/04-interactions.md) connects them to the SDK. Test the pointer path in desktop and XR.
 

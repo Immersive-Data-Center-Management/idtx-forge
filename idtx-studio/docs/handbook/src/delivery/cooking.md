@@ -32,6 +32,12 @@ flowchart TD
 
 Conductor compiles behavior sources against the composed stage and binds the generated WASM through temporary layer opinions. A compile failure aborts the build. Your authored levels remain source files; cooking does not replace them with flattened output.
 
+Runtime staging now removes Rust behavior source files and
+`idtx:behavior:source` opinions from its owned payload, including loose layers,
+prepared prototypes, built-in assets and nested USDZ contents. Compiled
+`idtx:behavior:module` bindings and WASM remain. Keep the original project for
+editing; a delivered package is not a replacement for its authoring sources.
+
 The current cook also validates native curve-placement bakes and authored animation clips in the saved sources and composed entries. A stale bake, placement now overlapping loaded-scene geometry, or invalid clip declaration aborts the cook before a replacement payload is published. Re-bake curves after changing their geometry/placement/settings, and use the clearance preview when the surrounding scene changes. Resolve invalid clip targets, ranges or source bindings before building again. The [USD authoring chapter](../composition/usd.md) describes the corresponding inspector controls.
 
 Runtime clip commands and status are in-memory transport state. Save the clip declarations, references, relationships and behavior source that reproduce that state; playing a clip in the editor does not bake its current pose into your authored world.
@@ -92,6 +98,13 @@ Cooked level IDs are the directory names, `hub` and `lab`. Confirm these when di
 
 The packager reads metadata embedded in the supplied Runtime. It checks its target architecture, behavior ABI/type compatibility and required features. A runtime lacking `pcvr` or an incompatible SDK/ABI is a distribution mismatch: obtain the corresponding authoring/runtime package from your supplier. Keep Conductor, the SDK and supplied target runtimes from the same compatible release together.
 
+For [multiplayer](../composition/multiplayer.md), declare
+`[build].extra_features = ["remote"]` and supply a matching remote-enabled
+Runtime with authoring support. Compile against the same SDK edition: ABI 3
+does not guarantee an older host implements multiplayer, image assignment,
+coordinate-basis or instancer imports. Verify capabilities on each changed
+binding, then test the cooked application with the intended Core release.
+
 The final content stamp identifies the configuration and file inventory. Record that stamp with your project revision, Conductor/runtime release and test results. A hash identifies an artifact; it does not measure performance or prove successful device testing.
 
 ## Relocate the completed experience
@@ -112,6 +125,12 @@ The walkthrough uses flattened USDZ entries with local assets. This makes its co
 `[build].loose_levels = true` requests loose asset closure for a compatible desktop/PCVR single-entry cook. It preserves source asset structure and instancing. The current multi-level cook uses its dedicated per-level path first; this flag does not produce loose per-level source packages. Quest and Vision Pro fall back to flattening for loose-entry mode with a warning.
 
 HTTP(S) asset references remain external during cooking. Such experiences need a supplier-provided resolver-enabled Runtime, the appropriate network policy and runtime credentials. For an offline release, keep the dependency closure local and resolve every missing-reference diagnostic before shipping.
+
+An embedded multiplayer replica is established after login/join at runtime;
+the project ships the empty holder and local workspace controls. Cooking does
+not save a membership, current peer poses or the mounted session's live content.
+Prepared local prototype IDs remain in `run.toml`; Core catalog payload paths
+are resolved by the shared session and use their own readiness contract.
 
 Leave **Embed dev login token** off for distributed packages. That optional development setting embeds a bearer credential in `run.toml`; an artifact containing it is intended only for your own device testing.
 

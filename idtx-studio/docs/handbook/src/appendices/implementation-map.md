@@ -16,6 +16,8 @@ Use this map to identify the component responsible for an authoring or delivery 
 | Quest runtime/resource tree | Supplied Android ARM64 runtime | Quest cook staging; Android SDK/JDK then assemble the APK |
 | Vision Pro native runtime/resource tree | Supplied visionOS ARM64 device runtime | Device app packaging; macOS/Xcode/signing/device tools complete delivery |
 | Optional net/remote/OpenExec/gesture support | Feature set compiled into supplied runtimes/resources | Relevant runtime operations; TOML requirements do not add native code |
+| Core multiplayer service | Compatible external Core release/account with `embedded-v1` and required features | Authorized catalogs, memberships, shared content and transient presence; [multiplayer workflow](../composition/multiplayer.md) |
+| Multiplayer-capable Conductor/Runtime | Matching remote-enabled distribution with runtime authoring support | `multiplayer`/target-aware scene-edit imports, replica preparation, protected mount and peer presentation |
 | Project manifest, schema 1 | Authored project.toml | Registry, policy and cook configuration; [project reference](../composition/project.md) |
 | Runtime manifest, schema 2 | Generated run.toml | Delivered entry/level registry, configuration and requirements; [cooking](../delivery/cooking.md) |
 | Guest ABI, version 3 | SDK-generated WASM and supplied host | Import/layout compatibility; rebuild source with the matching SDK |
@@ -24,9 +26,33 @@ Use this map to identify the component responsible for an authoring or delivery 
 
 ABI version alone does not identify additive API availability. An older ABI-3 SDK may lack a wrapper documented by this edition. Compile against the installed SDK and use the packager’s compatibility report for the supplied Runtime. A reported architecture/ABI/feature mismatch is a distribution mismatch; obtain the compatible components rather than modifying generated artifacts to bypass it.
 
-This API edition includes composed relationship/curve snapshot imports, source-specific input and capture, source-aware widget processing, and playback status/release. Named clips also need the matching native USD/session controller and cook validation. Keep the updated SDK with the updated Conductor and Runtime; matching ABI 3 on older binaries does not establish availability of these additive imports. The public reference documents actual host behavior when it differs from a low-level SDK comment, including the requirement for nonempty playback labels.
+The **3 December 2026** edition adds the following package requirements to the
+existing relationship/curve, input-capture, widget and named-clip contracts:
+
+| API/feature | Matching implementation needed |
+|---|---|
+| `Ctx::multiplayer`, `Ctx::scene_edit`, `Unsupported` | New bounded request/poll imports and native domain routing; shared work also needs Core permissions/profile/features. |
+| `Entity::parent_world_matrix/parent_relative_matrix`, `Scene::usd_to_world` | Scene basis snapshot import; prevents root/unit/up-axis conversion errors. |
+| `StageEdit::spawn_payload` | Host support for the additive `as_payload` envelope; reference callbacks and payload polling remain distinct. |
+| `Animations::asset_on` | Native discovery/sampling of a collision-body asset's child timeline, including the shared presentation-only exception. |
+| `StageEdit::set_widget_image` and button captions | New image import and matching widget assignment/rasterization path; normalized button size and numeric precision also need updated schemas/layout. |
+| PointInstancer placement/mask/opacity | Ticketed array-edit imports, argument budgets and frame-local renderer support. |
+| Runtime source stripping and built-in discovery | Updated cook/packager plus complete payload resources on the target. |
+
+Named clips still need the native USD/session controller and cook validation.
+Keep updated SDK, Conductor and Runtime together; matching ABI 3 on older
+binaries does not establish these additive imports or policies. The reference
+documents actual host behavior where a low-level comment differs, including
+nonempty clip labels, shared-only catalog payload/schema edits and head-only
+presence publication.
 
 A runtime capability grant, a project policy and compiled native support are separate requirements. For example, async HTTP needs the net grant, a permitted destination and runtime network support. A PCVR target needs its runtime and actual OpenXR backend. An editor control being visible does not establish every target’s hardware or external signing tool.
+
+For Core runtime participation, require the exact `collaborative_runtime` mode,
+`embedded-v1` profile, `/World` collaboration root and
+`runtime_presence_v1` in addition to canonical-results/snapshot/typed-attributes/
+atomic-creation features. Mode, persistence and publication are separate. The
+SDK's default session methods do not convert an edit session into runtime mode.
 
 ## Distribution acceptance
 
@@ -38,5 +64,8 @@ A developer can check a new authoring distribution without an engine checkout:
 4. Build Desktop Experience and confirm a finished package is produced.
 5. Run Hub → Lab → Hub and relocate the complete package.
 6. Repeat relevant Build/install checks for every advertised target runtime.
+7. For remote-enabled releases, run the two-client multiplayer checks against
+   the intended Core release, including readiness, permissions, presence,
+   leave/reconnect and relocated/device resource resolution.
 
 Report the distribution identity, missing component or compatibility message and the smallest failing step to the supplier. The [validation record](validation.md) describes which book checks have actually been performed.

@@ -10,8 +10,11 @@ for execution limits, attachment, errors, and deferred work. A coding agent can
 start with the [experience authoring contract](agent-guide.md), then follow
 the detailed reference sections linked there.
 
-This API edition uses guest ABI **3**. ABI compatibility alone does not mean
-every older package includes all additive SDK wrappers described here.
+This API edition was reviewed on **3 December 2026** and uses guest ABI **3**.
+It includes multiplayer, target-aware scene edits, asset-timeline playback,
+parent-relative transform reads, widget image updates and PointInstancer controls.
+ABI compatibility alone does not mean every older package includes all additive
+SDK wrappers described here.
 **Cargo Check** checks your source against the installed SDK; **Verify capabilities**
 builds a WASM module and checks its imports against the binding's grants.
 If an API is absent, obtain a matching Conductor/runtime package or use the
@@ -124,6 +127,8 @@ already updated. See [host scheduling](behavior-host.md#scheduling-and-errors).
 | `camera()` | `Option<CameraView>` | Active view camera, with stage-space ray and matrix; ambient, no grant. |
 | `context::<T>(&mut scratch)` | `Result<T>` | Immutable typed binding context; ambient, no grant. |
 | `stage_edit()` | `StageEdit` | Deferred USD session-layer operations; `stage_edit`. |
+| `scene_edit()` | `scene_edit::SceneEdit` | Target-aware ticketed edits; local targets need `stage_edit`, shared targets need `multiplayer` and Core edit permission. |
+| `multiplayer()` | `multiplayer::Multiplayer` | Core catalogs, session lifecycle and presence; `multiplayer`, compatible remote-enabled host and project policy. |
 | `scene()` | `Scene` | Queries, named children, custom data; `scene_query`. |
 | `event()` | `events::Event` | Current named event; `events`. |
 | `events()` | `events::Events` | Deferred targeted/broadcast event emission; `events`. |
@@ -131,6 +136,7 @@ already updated. See [host scheduling](behavior-host.md#scheduling-and-errors).
 | `xr()` | `XrHmd` | Tracked poses, joints, sources; `xr_hmd`. |
 | `physics()` | `Physics` | Runtime body lookup and suspend/resume; `physics`. |
 | `highlight()` | `Highlight` | Transient per-prim appearance; `overlay`. |
+| `render()` | `Render` | Frame-local PointInstancer opacity overrides; `overlay`. |
 | `draw()` | `Draw` | Transient world-space lines and markers; `overlay`. |
 | `widget()` | `Widget` | Panel-side click registration and transient fields; `widget`. |
 | `widgets()` | `Widgets` | Pointer-side widget handling; `widget`. |
@@ -170,6 +176,8 @@ decomposition. Use finite values, normalized quaternions, and nonzero scales.
 | `get_xform() -> Result<Transform>` | Read the host bridge's local transform component. |
 | `world_xform() -> Result<Transform>` | Read decomposed world transform. |
 | `world_matrix() -> Result<Mat4>` | Compose the world transform into a matrix. |
+| `parent_world_matrix() -> Result<Mat4>` | Parent frame in render/XR world coordinates; a top-level prim uses the stage's unit/up-axis basis. |
+| `parent_relative_matrix() -> Result<Mat4>` | Effective `parent_world.inverse() * world`; works on hydrated USD prims. |
 | `local_to_world(&pose) -> Result<Mat4>` | Treat this entity as parent: `parent_world * pose`. |
 | `parent() -> Result<Entity>` | Resolve parent. |
 | `child(index: u32) -> Result<Entity>` | Resolve child by index. |
@@ -181,15 +189,34 @@ Hierarchy, lookup, and visibility require `scene_query`. Transform reads are
 linked when either `scene_query` or `xform_write` is granted. `set_xform` requires
 `xform_write`.
 
-For USD-hydrated scene prims, use `ctx.stage_edit().set_transform(entity, &pose)`
+For local USD-hydrated scene prims, use `ctx.stage_edit().set_transform(entity, &pose)`
 or `set_self_transform`. `Entity::set_xform` writes the host's behavior bridge
 component; a hydrated prim may not have that bridge component for either local
 reads or writes. `world_xform()` has a scene-backend fallback for hydrated
-prims. Retain your intended local pose in behavior state or its authored context
-instead of assuming that `get_xform()` can read a USD prim's local transform. The
-session-layer path is the one used by the shipped player behaviors and updates
-USD followed by hydration. An accepted deferred write is not immediately
-observable inside the same hook.
+prims. Read their effective local pose with `parent_relative_matrix()` and retain
+your intended pose between deferred writes. The session-layer path is the one
+used by the shipped player behaviors and updates USD followed by hydration.
+An accepted deferred write is not immediately observable inside the same hook.
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+
+fn raise_local_prim(ctx: &Ctx, entity: Entity, distance_in_usd_units: f32) -> Result<()> {
+    let mut pose = Transform::from_matrix(entity.parent_relative_matrix()?);
+    pose.translation.y += distance_in_usd_units;
+    ctx.stage_edit().set_transform(entity, &pose)
+}
+```
+
+Grant `scene_query` and `stage_edit` for this helper. `ctx.scene().usd_to_world()`
+returns the USD-authored-world → render/XR-world matrix, including metre scale
+and up-axis conversion, with `scene_query`. The new parent helpers use that
+basis for top-level prims rather than assuming an identity parent. Cancelling
+both world bases yields parent-local USD units suitable for a stage edit.
+Reset-stack prims are expressed relative to their namespace parent, not as their
+raw authored transform-op stack; a singular parent inverse is rejected.
+For a shared prim use [target-aware edits](#target-aware-scene-edits) instead
+of `StageEdit`. The host routes it to Core and checks its authority.
 
 Opaque handles belong to one live scene. They can become stale after removal,
 reprojection, or level changes. Cache them only while that ownership is valid;
@@ -341,6 +368,24 @@ Use the `on_input` hook when edge dispatch is more convenient than polling.
 Compare its `InputActionId` with a cached action's `id()`. Under overload, frame
 and input hooks are best-effort; do not build a correctness-critical state
 machine that assumes every input edge will survive exhausted dispatch budgets.
+
+### Desktop physical keyboard bindings
+
+The windowed Runtime now forwards the full Latin physical-key set to the action
+router, including keys beyond the built-in movement bindings. Use these exact
+source names in `input_map.toml`:
+
+| Keys | Binding names |
+|---|---|
+| Letters and top-row digits | `Key/A` … `Key/Z`, `Key/0` … `Key/9`. |
+| Editing/navigation | `Key/Space`, `Key/Tab`, `Key/Enter`, `Key/Escape`, `Key/Backspace`, `Key/Delete`, `Key/Insert`, `Key/Home`, `Key/End`, `Key/PageUp`, `Key/PageDown`, `Key/ArrowUp`, `Key/ArrowDown`, `Key/ArrowLeft`, `Key/ArrowRight`. |
+| Punctuation | `Key/Backquote`, `Key/Minus`, `Key/Equal`, `Key/BracketLeft`, `Key/BracketRight`, `Key/Backslash`, `Key/Semicolon`, `Key/Quote`, `Key/Comma`, `Key/Period`, `Key/Slash`. |
+| Modifiers and function keys | `Key/Shift`, `Key/Control`, `Key/Alt`, `Key/Super`, `Key/F1` … `Key/F12`; left/right modifiers share a name. |
+
+These are layout-independent physical controls, not a text-entry or IME API.
+Repeated key presses remain held; the router derives action edges per frame.
+Host shortcuts, including desktop Escape, may consume a key before forwarding.
+Declare each logical action on the binding as usual and test with viewport focus.
 
 ### Pointer sources and modal input capture
 
@@ -582,22 +627,31 @@ not successful immediate USD mutation.
 | `attach_hud(camera, name, image, [width, height], opacity)` | Create a centered `IdtxHud` child. |
 | `attach_self_hud(name, image, size_px, opacity)` | Attach a HUD below self. |
 | `attach_crosshair(image, size_px)` | Centered `Crosshair` at full opacity. |
-| `set_widget_value(child_name, value)` | Author a string readout below this panel. |
+| `set_widget_value(child_name, value)` | Author a string readout, or update an `IdtxWidgetButton` caption below this panel. |
+| `set_widget_image(child_name, image)` | Assign/clear the asset of an existing panel-relative `IdtxWidgetImage`. |
 
 HUD size `[0, 0]` uses native image pixels. Widget names are panel-relative
 namespace paths such as `"Row/Value"`; target an `IdtxWidgetFieldString` when
-writing a string value. These readouts become session-layer USD opinions.
+writing a string value. On a button the host writes `idtx:widget:label` instead.
+These readouts become session-layer USD opinions.
 For secret or editable transient input values, use `Widget::set_value` instead.
 
-The current public SDK does not have a general `set_attribute`, asset-reference
-mutation, or unrestricted USD handle. Define richer reusable structures as
-prepared prototypes and spawn them through the bounded interface below.
+`set_widget_image` accepts a nonempty child path of at most 256 bytes and an
+asset string of at most 4096 bytes; an empty asset clears the image. Empty or
+traversal path segments and control characters in the asset are rejected.
+The child must already be an `IdtxWidgetImage`; the operation does not create
+one. HTTP images use the host resolver and network/exact-origin credential
+policy. Keep tokens out of asset URLs. See [widget content updates](widgets.md#update-captions-and-images).
+
+The public SDK has no general `set_attribute` or unrestricted USD handle.
+Create reusable local structures through the prepared prototype interface
+below; use `scene_edit()` for supported Core-authoritative content operations.
 
 ## Reference/payload spawning and callbacks
 
-Reference spawning selects a **registered, prepared prototype ID**, not an
-arbitrary file path or network URL. Preparation belongs to the runtime/cook
-pipeline. The guest supplies a parent, new child name, local transform, owned
+`StageEdit` reference/payload spawning selects a **registered, prepared prototype
+ID**, not an arbitrary file path or network URL. Preparation belongs to the
+runtime/cook pipeline. The guest supplies a parent, new child name, local transform, owned
 typed context, and optionally attribute connections.
 
 ```rust
@@ -664,6 +718,10 @@ references omit that field and remain compatible with older ABI-3 hosts. A host
 without the extension rejects payload requests explicitly. Payloads share the
 same capability grant, quotas, rollback, ownership and readiness handling as
 references. USD payload load state is established before projection.
+This SDK exposes payload spawning through the polling method only; there is
+no `StageEdit::spawn_payload_async` or payload-with-connections wrapper.
+The callback forms above create references. Core-catalog payload creation is
+a separate [target-aware scene edit](#target-aware-scene-edits).
 
 The state progression is:
 
@@ -685,7 +743,10 @@ behavior bindings to attach, and to complete `on_start` when playing.
 from the callback's terminal failure. A synchronously rejected request never
 registers a handler or produces a completion. Stop/detach/destruction cancels
 requester-owned pending work; do not expect a callback after the requester has
-gone away. Do not poll a callback-owned ticket as well.
+gone away. Prefer one consumption model. Polling a callback-owned ticket does
+not cancel its promised callback or release its pending-work reservation:
+terminal callback delivery still happens once while its requester is live,
+subject to dispatch budgets, even if polling consumed the status first.
 
 Current bounds are 8192 bytes of context, 16384 bytes of context/connection
 envelope, and 16 connections per request. Child names must be ASCII USD
@@ -720,6 +781,159 @@ attribute paths are also accepted by syntax validation; session-side checks
 enforce the permitted subtree and compatible types. Traversal segments,
 variants, empty segments, and non-identifier property namespaces are rejected.
 Connections and context are applied with the reference transaction.
+
+## Target-aware scene edits
+
+Mutation methods on `ctx.scene_edit()` take live entities and return
+`Result<multiplayer::Ticket>`.
+The host resolves each target's local/shared domain; a behavior cannot select
+authority by providing a path prefix or changing `idtx:playerRole`.
+
+| Method | Current implementation |
+|---|---|
+| `spawn_primitive(parent: Entity, type_name: &str, initial: &Transform)` | Local or shared creation with host/server-chosen naming. Local types: `Xform`, `Cube`, `Sphere`, `Capsule`, `Cylinder`, `Cone`, `Plane`; shared types are also subject to Core support. |
+| `set_transform(target: Entity, transform: &Transform)` | Local or shared parent-relative transform. |
+| `spawn_payload(parent: Entity, asset: &str, initial: &Transform)` | Ready shared parent only; server-resolved catalog asset path, not a runtime prototype ID. |
+| `apply_api(target: Entity, schema: &str)` | Shared target only in this host; append a supported single-apply API schema while preserving existing schema opinions. Core validates eligibility. |
+| `set_active(target: Entity, active: bool)` | Local active-state edit or Core-authorized soft delete/restore of a supported root. |
+| `poll(ticket, &mut scratch)` | Same bounded response contract as `Multiplayer::poll`; consume every terminal result. |
+
+Local destinations require `stage_edit`; shared destinations require
+`multiplayer` and the membership's Core `edit` permission. Grant both when
+the same behavior addresses both domains. Linking the facade with either
+grant does not authorize the other domain. Local operations need runtime
+authoring support; shared operations also need remote/multiplayer support.
+`spawn_payload` and `apply_api` currently fail for local targets despite the
+facade's general target-aware entry point.
+
+The multiplayer facade lists stages/sessions, not an asset catalog. Obtain
+payload asset paths through the supported Core catalog/HTTP integration or
+authored asset selection; do not substitute a stage ID or local prototype ID.
+
+Transforms use the target parent's USD coordinates and units. For shared
+content this includes the remote stage's units, after the host's mount
+normalization. Use `parent_relative_matrix()` to read a current pose before
+editing it. The SDK validates finite TRS and normalized quaternions. Asset
+strings are nonempty, at most 4096 bytes and contain no control characters;
+schema names are nonempty, at most 256 bytes, ASCII alphanumeric/underscore.
+
+Creation success means local projection has finished; shared success also
+requires Core's accepted canonical result and replica application. Decode
+`scene_edit::ReadyPrim` only from a successful creation response. Its fields
+are `path: ContextString<2048>` and `entity: u64`; `handle()` converts to a
+locally usable `Entity`. Neither that handle nor a ticket is a server ID.
+Follow-up edits get their own tickets; mutation success reports
+`state = "applied"` and `path`, without promising a new entity.
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+use idtx_behavior_sdk::multiplayer::Ticket;
+use idtx_behavior_sdk::scene_edit::ReadyPrim;
+
+fn request_cube(ctx: &Ctx, parent: Entity) -> Result<Ticket> {
+    let pose = Transform {
+        translation: Vec3::new(2.0, 0.5, -4.0),
+        scale: Vec3::splat(0.4),
+        ..Transform::default()
+    };
+    ctx.scene_edit().spawn_primitive(parent, "Cube", &pose)
+}
+
+// Call once per later update with a retained ticket. Stop polling after Some/Err.
+fn poll_cube(ctx: &Ctx, ticket: Ticket) -> Result<Option<Entity>> {
+    let mut scratch = [0u8; 64 * 1024];
+    let Some(response) = ctx.scene_edit().poll(ticket, &mut scratch)? else {
+        return Ok(None);
+    };
+    if !response.is_success() {
+        log::warn("Cube creation failed; inspect the terminal response diagnostic");
+        return Err(response.error.into());
+    }
+    let prim: ReadyPrim = response.decode()?;
+    Ok(Some(prim.handle()))
+}
+```
+
+Choose a concrete local parent or a joined, ready shared holder before calling
+these helpers. Retain the ticket in the requesting behavior, then retain the
+returned entity only for the current scene. Keep the response's JSON `message`
+for a useful failure UI. Deactivation, reconnect and travel can invalidate
+handles; the API does not supply a path-only restore operation for a vanished
+entity. Resolve a current usable handle before a later request.
+
+A preparing, disconnected or unauthorized shared target fails explicitly and
+never falls back to local authoring. `StageEdit`, bridge writes, physics and
+ordinary clip transport cannot bypass the protected mount or mutate its
+ancestors. Accepted shared content is not removed when its requesting behavior
+stops. See [multiplayer composition](../composition/multiplayer.md) for lifecycle,
+content eligibility and uncertain remote outcomes.
+
+## Bounded PointInstancer updates
+
+Use an existing, loaded USD `PointInstancer` with resolved `prototypes`.
+`PointInstance`, `PointInstanceOpacity`, `StageEditTicket` and `StageEditResult`
+are prelude exports. Instances have native signed IDs; they are not individual
+USD prims or SDK entities.
+
+| API | Contract |
+|---|---|
+| `stage_edit().set_point_instances(entity, &[PointInstance], invisible_ids: &[i64]) -> Result<StageEditTicket>` | Atomically replace local placements, explicit IDs, prototype indices and the native binary visibility mask. |
+| `stage_edit().set_point_instancer_visibility(entity, invisible_ids: &[i64]) -> Result<StageEditTicket>` | Replace only `invisibleIds`; preserve placements/prototypes and authored `inactiveIds`. |
+| `stage_edit().edit_status(ticket) -> Result<StageEditResult>` | `status` 0 Accepted, 1 Committed, 2 Failed; `error` is an ABI code. `is_terminal()` and `committed()` inspect it. Terminal reads consume the result. |
+| `render().set_point_instance_opacities(entity, &[PointInstanceOpacity]) -> Result<()>` | `overlay` grant; frame-local continuous coverage for existing native IDs, without USD authoring. |
+
+`PointInstance` fields are `id: i64`, `prototype_index: u32`, `reserved: u32`,
+`position: [f32; 3]`, `orientation_xyzw: [f32; 4]`, and `scale: [f32; 3]`.
+Default is ID/prototype zero, zero position, identity rotation and unit scale.
+Use unique IDs, finite values, unit XYZW quaternions and `reserved = 0`.
+Positions are instancer-local USD units; USD composes parent and prototype
+transforms. Masks name IDs, not array positions; negative/noncontiguous IDs work.
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+
+fn allocate_points(ctx: &Ctx, instancer: Entity) -> Result<StageEditTicket> {
+    ctx.stage_edit().set_point_instances(instancer, &[
+        PointInstance { id: 77, position: [1.0, 0.0, 0.0], ..PointInstance::default() },
+        PointInstance { id: -9, position: [2.0, 0.0, 0.0], ..PointInstance::default() },
+    ], &[-9])
+}
+
+// Call only after the placement ticket committed, and reissue each visible frame.
+fn fade_point(ctx: &Ctx, instancer: Entity) -> Result<()> {
+    ctx.render().set_point_instance_opacities(instancer, &[
+        PointInstanceOpacity { id: 77, opacity: 0.37, reserved: 0 },
+    ])
+}
+```
+
+Retain and poll the placement ticket before using its new IDs. At most **4096
+instances**, **256 prototypes** and **64 outstanding edit tickets per behavior**
+are supported. The argument/queue limits can reject smaller requests: placement
+wire data uses `56 * count + 8 * hidden_count` bytes; mask-only uses
+`8 * hidden_count`. The default argument cap is 64 KiB. For a maximum-size
+pool configure **Project Settings > Behavior > Argument / command cap**, e.g.:
+
+```toml
+[behavior.limits]
+argument_bytes = 524288
+```
+
+Queue acceptance is not commit. Validation/rollback is atomic, with liveness
+and prototype checks repeated at commit. Stop/unload cancels pending work;
+unknown/consumed tickets return `NotFound`. These are local session-layer
+defaults, not saved source edits or multiplayer scene-edit tickets.
+
+Opacity records use 16 bytes each and require unique existing IDs, finite
+coverage in `[0,1]` and zero `reserved`. Overrides last one behavior frame;
+reissue them even on zero-delta updates to hold the effect. Missing IDs revert
+to authored `primvars:displayOpacity`, or 1 if absent. Native visibility masks
+and ancestor visibility still apply. Authored opacity supports a constant
+float array of length one or a vertex array parallel to the allocation.
+Use a presence-opacity material with material opacity 1 for direct coverage,
+including emissive fading. Opacity and mask pulses reuse prepared prototypes;
+avoid replacing all placements for each pulse. Native edit/status calls return
+`NotFound`; native opacity calls are inert `Ok(())`.
 
 ## Widgets
 
@@ -984,6 +1198,8 @@ Queue success is not acknowledgement of a receiver handling the name. The
 public event envelope still has target, name and opaque bytes, without a
 generic sender-identity accessor. Native free-function posting returns
 `NotFound`; the compatibility `Events` methods remain inert `Ok(())`.
+These events stay within the local behavior host; `events::broadcast` is not
+a network broadcast to other participants.
 
 The `animations` module exposes `ctx.animations().clip(label)` for the caller's own binding,
 and `clip_on(entity, label)` for an explicit owner. `Clip` has these methods:
@@ -1091,6 +1307,43 @@ Named declarations give reusable behaviors a stable authored label. A bare
 discovered skeletal source with no bound consumers cannot be independently
 played; declare the actor clip that selects its targets/source.
 
+### Asset timeline playback
+
+`ctx.animations().asset_on(entity) -> Clip<'static>` addresses the reserved
+`animations::ASSET_TIMELINE` label, `"__idtx_asset_timeline"`. The host discovers
+a composed time-sample range below the direct, active/loaded asset children of
+an `IdtxCollisionBodyAPI` owner. Use that collision-body placement root as the
+entity, not an arbitrary mesh, skeleton or mount holder. Static assets have no
+playable timeline and return `NotFound` from status.
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+
+fn play_asset(ctx: &Ctx, placement: Entity) -> Result<()> {
+    let timeline = ctx.animations().asset_on(placement);
+    timeline.set_looping(true)?;
+    timeline.play()
+}
+
+fn stop_asset(ctx: &Ctx, placement: Entity) -> Result<()> {
+    ctx.animations().asset_on(placement).stop()
+}
+```
+
+Grant `playback`; resolving a hit to `ctx.scene().collision_body(hit.entity)`
+also needs `scene_query`. The same Pause/Seek/Speed/Loop/Release/status methods
+apply. Stop rewinds and retains acquired ownership; Release returns to the
+containing timeline, which may still be playing. Inspect status on a later
+tick to confirm transport application.
+
+The timeline samples the asset's descendants without moving its outer placement
+prim. On a protected shared asset this is an explicit **local presentation**
+exception: it does not author remote transforms or synchronize a playhead with
+peers. Ordinary named-clip commands cannot mutate protected shared content.
+The host discovers this timeline for both fresh payloads and eligible flattened
+asset hierarchies after rejoin. Authored named clips remain the way to select
+specific ranges, channels and skeletal sources on local actors.
+
 ### Status and animation lifecycle events
 
 Import the typed status as `idtx_behavior_sdk::animations::PlaybackStatus`
@@ -1119,6 +1372,13 @@ JSON payload has `owner: u64` (live entity bits, not a persistent ID),
 `clip`, `channel`, `run_id: u64` and `error`. Events share bounded work queues
 and may be dropped under pressure; durable status remains queryable. Compare
 the payload's run ID with current status before acting on a late completion.
+
+The issuing attachment separately receives `animation.command` after a queued
+transport request is applied/rejected. Its JSON has `sequence: u64`, `clip`,
+`target: u64`, `applied: bool` and `error`. This is command feedback, not clip
+completion or proof that a later pose has sampled. For an existing clip,
+`last_command_sequence/applied/error` in status retain the latest outcome.
+Use the `events` grant to read these notices; their delivery is also bounded.
 
 ```rust
 use idtx_behavior_sdk::prelude::*;
@@ -1199,6 +1459,161 @@ fn enter_gallery(ctx: &Ctx, score: u32) -> Result<()> {
 }
 ```
 
+## Multiplayer lifecycle and presence
+
+`ctx.multiplayer()` is the bounded behavior interface to IDTX Core. Grant
+`multiplayer` and use a compatible remote-enabled Conductor/Runtime with
+runtime authoring support, allowed network destinations and an authorized
+Core origin. Authentication uses the separate `net`/`auth_write` APIs below;
+the multiplayer facade itself does not require those grants just to use
+credentials already held by the host. See [multiplayer setup and workflow](../composition/multiplayer.md).
+
+Import `Ticket`, `Response`, `SessionMode` and `Persistence` from
+`idtx_behavior_sdk::multiplayer`; they are not prelude exports. All operations
+in this table return `Result<Ticket>`, except `poll`:
+
+| Method | Meaning |
+|---|---|
+| `list_stages(server: &str, page: u32, page_size: u32)` | Browse authorized, embedded-compatible stages. |
+| `create_stage(server: &str, name: &str)` | Create an empty Y-up/metre stage rooted at `/World`; neither creates nor joins a session. Use a name of at most 128 bytes for the current Core client. |
+| `list_sessions(server, page, page_size)` | Browse compatible runtime sessions. |
+| `list_sessions_mode(server, page, page_size, mode: SessionMode)` | Browse the exact requested mode. |
+| `create_session(server, stage_id: &str, mode: SessionMode, persistence: Persistence)` | Create a separate session over a selected stage; does not join. |
+| `session(server, session_id: &str)` / `session_mode(server, session_id, mode)` | Validate the selected session before travel; does not join or change its mode. |
+| `join(server, session_id, mount_path: &str)` / `join_mode(server, session_id, mount_path, mode)` | Join and mount an authoritative private replica at an existing empty local holder; success waits for initial synchronization and projection. |
+| `leave()` | Remove this membership and local mount; does not delete/end the session or publish the source stage. |
+| `activate_presence(player: Entity)` | Publish the selected locally controlled entity as the head pose, after a runtime join is ready. |
+| `deactivate_presence()` | Stop local pose publication while keeping the shared scene joined. |
+| `participants()` | Read a bounded host snapshot of remote peers, scene connectivity/readiness and presence status. |
+| `avatars(enabled: bool)` | Show/hide trusted local peer visuals independently of your own pose publication. |
+| `reconnect()` | Replace the selected connection/replica with fresh authoritative state; never replay indeterminate edits. |
+| `poll(ticket: Ticket, scratch: &mut [u8]) -> Result<Option<Response<'_>>>` | `None` is pending; `Some` is a one-shot terminal response borrowing scratch. |
+
+`server` is an HTTP(S) **origin**, e.g. `http://localhost:8080`, with no
+application path, query, fragment or userinfo. Use the IDs returned by Core,
+not USD filenames. Pages are zero-based with **1..64** entries per page.
+Session mode is `SessionMode::CollaborativeRuntime` or
+`SessionMode::CollaborativeEdit`; convenience methods without a mode select
+runtime. `Persistence::Persistent` maps to Core's `persistent_workspace`,
+and `Persistence::Ephemeral` selects an ephemeral session. Both are independent
+of mode. Creation requests disable automatic source publication
+(`auto_commit = false`). The guest facade exposes no checkpoint, publish, ACL-management or
+end-session method.
+
+### Polling and response contracts
+
+An admitted ticket belongs only to its originating behavior instance. It is
+unrelated to `SpawnTicket` and `StageEditTicket`. Requests serialize into at
+most **8192 bytes**; results are at most **64 KiB**. There can be **16
+outstanding or unconsumed tickets per behavior**, shared with `scene_edit()`.
+Each reservation survives worker dispatch and occupies queue capacity until
+consumed/cancelled. Request smaller catalog pages if the complete result would
+exceed the result bound; page size 64 does not guarantee it fits.
+
+Poll once per update. An undersized scratch buffer returns `InvalidArgument`
+without consuming the response, so retry with sufficient storage. A terminal
+response is consumed when copied, even if subsequent decoding fails. A second
+poll, a foreign ticket or a retired ticket returns `NotFound`. `Response` has
+`error: ErrorCode`, `body: &[u8]`, `is_success()` and
+`decode::<T>() -> Result<T>`. Check success before decoding the success shape.
+Failure bodies normally contain `{"message":"..."}`; admission/poll errors
+arrive as `Err` instead. Own any data needed after scratch is reused.
+
+| Operation | Useful success fields |
+|---|---|
+| Stage catalog | `stages`, `offset`, `limit`, `total`, `next_offset`; entries include `stage_id`, `name`, `eligible`, `permissions`, nullable `meters_per_unit`/`up_axis`. |
+| Session catalog | `sessions`, `total`, `next_offset`; entries include `session_id`, `stage_id`, `mode`, `profile`, `features`, `permissions`, `persistence_policy`, `auto_commit`. |
+| Create stage / create or validate session | The respective descriptor directly, not inside a `stage`/`session` envelope. |
+| Join / reconnect | `state = "ready"`, `session_id`, `mode`, `mount_path`, `meters_per_unit`, `up_axis`. |
+| Presence activation / deactivation / leave | `state = "active"` / `"inactive"` / `"left"`. |
+| Peer visuals | `enabled: bool`. |
+| Participants | `participants`, `connected: bool`, `ready: bool`, nullable `message`, and `presence` with `state` and nullable `message`. |
+
+This complete behavior illustrates join polling from non-secret typed settings.
+Attach it to a local controller **outside the mount**, provide `server`,
+`session_id` and the actual composed `mount_path` in its context, and establish
+host credentials first. A lobby-driven experience instead carries the selected
+origin/session ID through level state as shown in the multiplayer chapter.
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+use idtx_behavior_sdk::multiplayer::{SessionMode, Ticket};
+
+#[derive(Deserialize)]
+#[serde(crate = "idtx_behavior_sdk::serde")]
+struct JoinSettings {
+    server: ContextString<2048>,
+    session_id: ContextString<128>,
+    mount_path: ContextString<2048>,
+}
+
+#[derive(Deserialize)]
+#[serde(crate = "idtx_behavior_sdk::serde")]
+struct Joined {
+    state: ContextString<16>,
+    mode: SessionMode,
+}
+
+#[derive(Deserialize)]
+#[serde(crate = "idtx_behavior_sdk::serde")]
+struct Failure {
+    message: ContextString<4096>,
+}
+
+#[derive(Default)]
+pub struct JoinWorkspace {
+    pending: Option<Ticket>,
+    ready: bool,
+}
+
+#[behavior]
+impl JoinWorkspace {
+    fn on_start(&mut self, ctx: &Ctx) -> Result<()> {
+        self.ready = false;
+        let mut scratch = [0u8; 8192];
+        let settings: JoinSettings = ctx.context(&mut scratch)?;
+        self.pending = Some(ctx.multiplayer().join(
+            settings.server.as_str(), settings.session_id.as_str(),
+            settings.mount_path.as_str(),
+        )?);
+        Ok(())
+    }
+
+    fn on_update(&mut self, ctx: &Ctx, _dt: f32) -> Result<()> {
+        let Some(ticket) = self.pending else { return Ok(()); };
+        let mut scratch = [0u8; 64 * 1024];
+        let Some(response) = ctx.multiplayer().poll(ticket, &mut scratch)? else {
+            return Ok(());
+        };
+        self.pending = None;
+        if !response.is_success() {
+            if let Ok(failure) = response.decode::<Failure>() {
+                log::warn(failure.message.as_str());
+            } else {
+                log::warn("Join failed without a decodable diagnostic");
+            }
+            return Ok(());
+        }
+        let joined: Joined = response.decode()?;
+        self.ready = joined.state.as_str() == "ready"
+            && joined.mode == SessionMode::CollaborativeRuntime;
+        if self.ready { log::info("Shared scene ready"); }
+        Ok(())
+    }
+}
+```
+
+The example needs `multiplayer`; it establishes scene readiness only. Presence
+is a subsequent explicit request, and a production coordinator also handles
+leave/reconnect and polls participant status while joined. Use one coordinator
+per workspace: the current host supports **one embedded mount** at a time.
+After reconnect, reacquire shared entities and reactivate presence. Complete
+`leave()` while the coordinator and credentials are still live before logout
+or a level transition. Stopping/detaching retires behavior-owned tickets;
+already accepted Core edits can survive that teardown. Native request and poll
+methods return `Unsupported`, and a host without multiplayer support reports
+`Unsupported` rather than simulated success.
+
 ## Asynchronous HTTP and authentication
 
 `net` APIs are in the SDK on every guest build; the supplied runtime must
@@ -1267,7 +1682,7 @@ input, and implements a subset of the host's AAS accessor.
 
 Authentication methods need `auth_write` and an explicit configured
 `[network] auth_origins` group. The same origin-scoped credentials can serve
-remote USD resolution, behavior HTTP, and OpenExec. A network allowlist by
+remote USD resolution, behavior HTTP, multiplayer, and OpenExec. A network allowlist by
 itself grants no credential write or sharing authority.
 
 | Auth API | Meaning |
@@ -1288,7 +1703,8 @@ or a newer login changes it. Never log tokens or put them into USD context.
 
 `BehaviorError` wraps `abi::ErrorCode`; use `.code()` to inspect it and `?` to
 propagate it. Codes are `Ok`, `StaleHandle`, `NotFound`, `TypeMismatch`,
-`CapabilityDenied`, `ReadOnly`, and `InvalidArgument`. See
+`CapabilityDenied`, `ReadOnly`, `InvalidArgument`, and `Unsupported` (the
+host/build does not implement an optional operation). See
 [host error handling](behavior-host.md#scheduling-and-errors) before deciding
 which errors should abort initialization.
 
@@ -1303,7 +1719,10 @@ with caller-owned storage. These utility exports are not in `prelude::*`.
 Native tests should call pure helpers and context decoders. The main stub
 defaults are identity transforms, no entity lookup, no camera or XR poses,
 inactive input/capture, ray misses, no carried state, and inert writes.
-Relationship/curve queries and animation status return `NotFound`. The
+Relationship/curve queries, PointInstancer edit/status calls and animation status
+return `NotFound`. Multiplayer and target-aware scene-edit requests/polls return
+`Unsupported`; they do not simulate a successful join or edit. `usd_to_world()`
+returns identity and render-opacity updates are inert. The
 free `events::post/broadcast` and `playback::command` functions return
 `NotFound`; compatibility `Events`/`Clip` transport methods remain inert
 `Ok(())`. Native direct widget activation returns false and navigation cannot

@@ -9,6 +9,8 @@ Resolve the following paths within its src directory before changing behavior:
 - reference/behavior-sdk.md: public signatures, types, examples and limits.
 - reference/behavior-host.md: capabilities, lifecycle and deferred operations.
 - composition/project.md and composition/usd.md: manifest and layer contracts.
+- composition/multiplayer.md: Core lifecycle, shared authority and presence when
+  adding a networked extension to this local example.
 - testing.md and delivery/cooking.md: validation and packaged acceptance.
 
 If the handbook is unavailable, preserve this example's proven APIs and report
@@ -61,16 +63,27 @@ Behavior rules:
 - Widgets.handle returns occlusion. handle_from separates occluded from handled;
   child clicks and on_panel_click background events have distinct kinds.
 - Hydrated USD content supplies world matrices. get_xform() has no hydrated USD
-  fallback; preserve local TRS by deriving it from parent/child world matrices.
+  fallback; use parent_relative_matrix() for effective local USD TRS.
+  parent_world_matrix()/scene().usd_to_world() account for root units/up axis.
 - Stage edits are deferred. New spawns are not immediately queryable. Use the
   documented spawn_reference_async callback and wait for terminal Ready/Failed.
 - Register prototype IDs in project.toml; use ASCII identifiers such as specimen.
-  Behaviors cannot spawn arbitrary asset files or URLs.
+  StageEdit spawning uses registered IDs, with reference callbacks or payload
+  polling. Core-catalog payload spawning instead uses the shared scene_edit API.
+- Multiplayer requires matching remote-enabled hosts, project origin policy and
+  Core permissions. Keep players/behaviors local; join an empty shared holder in
+  the destination level. Wait for ready, then activate head-pose presence.
+- scene_edit() routes live targets by authority. Poll its per-behavior Ticket;
+  shared creation completes after Core acceptance and local projection. Never
+  fall back to local writes or replay an edit with an unknown remote outcome.
+- Reconnect requires fresh handles and presence activation. Complete leave()
+  before clearing credentials/travelling; accepted shared content survives leave.
 - Handles and behavior state end with level teardown. Carry bounded data through
   ctx.level() state and resolve fresh entities on attachment. This is no save file.
 - Register widgets with panel-relative child names. WASM-only callback registries
   require #[cfg(target_arch = "wasm32")] around registration in native-testable code.
-- Native SDK host wrappers are inert stubs; native logic checks cannot establish
+- Native multiplayer/scene-edit methods return Unsupported; other host wrappers
+  are stubs. Native logic checks cannot establish
   rendering, host calls, input dispatch, spawn readiness or room travel.
 
 Validation:

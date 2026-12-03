@@ -7,6 +7,11 @@ authority; this book describes the public API and the effects an author can
 expect. Start with [setup](../setup.md), then use the
 [API task index](sdk-overview.md) and [complete SDK reference](behavior-sdk.md).
 
+This contract reflects the **3 December 2026** API review. In addition to the
+local experience workflow, use [multiplayer composition](../composition/multiplayer.md)
+when adding Core catalogs, shared edits or presence. Project/runtime schemas
+remain 1/2 and guest ABI remains 3; additive imports still need matching hosts.
+
 Before changing an experience, read its `project.toml`, `input_map.toml`,
 referenced USD layers, and behavior source. Record the installed Conductor
 and supplied target runtime versions. Keep authored files portable and keep
@@ -302,11 +307,12 @@ operation's runtime availability.
 | `input` | `input::action`, per-source `Action` reads and `CaptureToken`; declared logical actions. |
 | `scene_query` | `Entity::find`, hierarchy/visibility, composed relationships, curve samples and raycasts. |
 | `xform_write` | `Entity::set_xform`; bridge transform writes. Transform reads also link with `scene_query`. |
-| `stage_edit` | `ctx.stage_edit()` local transforms, visibility, bounded definitions/removal, HUDs/readouts, prepared reference spawning. |
+| `stage_edit` | Local `ctx.stage_edit()` transforms, visibility, HUDs/readouts/images, prepared reference/payload spawning, instancer transactions; local `ctx.scene_edit()` targets. |
+| `multiplayer` | `ctx.multiplayer()` Core catalogs/lifecycle/presence and shared `ctx.scene_edit()` targets; remote-enabled host, origin policy and Core permissions also required. |
 | `events` | `events::post/broadcast`, `ctx.events().emit/broadcast`, `ctx.event()` during `on_event`. |
-| `playback` | `ctx.animations().clip/clip_on`, transport/release/status and `playback::command`. |
+| `playback` | `ctx.animations().clip/clip_on/asset_on`, transport/release/status and `playback::command`. |
 | `widget` | Child/background callbacks, source-aware pointer handling and explicit activation. |
-| `overlay` | `ctx.highlight()` and `ctx.draw()` temporary render feedback. |
+| `overlay` | `ctx.highlight()`, `ctx.draw()` and `ctx.render().set_point_instance_opacities()` frame-local feedback. |
 | `xr_hmd` | `ctx.xr()` tracked poses, hands/joints, source snapshots and recenter. |
 | `physics` | `ctx.physics().body/suspend/resume/set_simulated`; supplied runtime simulation required. |
 | `level_control` | `ctx.level().goto/goto_with_spawn/cancel/read_state/set_state`. |
@@ -337,14 +343,24 @@ Removal, reprojection, or travel can invalidate cached handles. Handle
 `StaleHandle`, resolve again when appropriate, and store stable values rather
 than handles across levels.
 
-For USD-authored objects use `ctx.stage_edit().set_transform(entity, &pose)`.
+For local USD-authored objects use `ctx.stage_edit().set_transform(entity, &pose)`.
 `Entity::get_xform/set_xform` address bridge components that an ordinary
-hydrated USD prim may not possess. To derive an authored object's local pose,
-use `parent_world.inverse() * entity.world_matrix()?`, then
-`Transform::from_matrix`. Keep the intended local pose in behavior state.
+hydrated USD prim may not possess. Read an effective local pose with
+`Transform::from_matrix(entity.parent_relative_matrix()?)`.
+`parent_world_matrix()` uses `scene().usd_to_world()` for a top-level parent,
+cancelling metre/up-axis normalization instead of assuming identity. These
+reads require `scene_query`; stage-edit writes use authored parent-local units.
+Reset-stack values are relative to the namespace parent, not the raw op stack.
+Keep the intended local pose in behavior state.
 Accepted stage edits enqueue session-layer opinions and become observable
 after the session reconciles; an immediate query in the same hook can read
 the previous snapshot. There is no general SDK `set_attribute` operation.
+
+Shared targets use `ctx.scene_edit()` and Core authority. The same facade
+supports local primitive/transform/active edits with `stage_edit`. A linking
+check cannot prove the destination or Core permissions; grant both local/shared
+buckets if both are used. Import `multiplayer::Ticket` and
+`scene_edit::ReadyPrim` explicitly: they are outside the prelude.
 
 `ctx.context::<T>(&mut scratch)` decodes a binding snapshot fixed during each
 hook. A valid authored change reattaches at reconciliation, resets Rust fields
@@ -399,6 +415,11 @@ and values for that source. `Action::source()` reports the selected source or
 the aggregate action's provenance. Keep action declarations and physical
 bindings explicit. A source selector does not synthesize tracking or input.
 
+The desktop Runtime forwards physical Latin letters, digits, punctuation,
+navigation/modifier keys and F1–F12. Use the exact `Key/...` names in the
+[keyboard table](behavior-sdk.md#desktop-physical-keyboard-bindings); this is
+action input, not Unicode text entry. Host shortcuts may consume a key first.
+
 Use `on_input_capture(&mut self, ctx: &Ctx) -> Result<()>` to request modal
 ownership before normal input consumers run. Retain an
 `input::CaptureToken` acquired with local player, target, explicit source,
@@ -429,7 +450,8 @@ code, `widgets.click` declaration, and desktop/XR bindings. The macro's
 widget callback registry exists on WASM; when a source also supports native
 tests, guard `on_click` registration with `#[cfg(target_arch = "wasm32")]`.
 
-Spawn only prepared prototype IDs registered in `project.toml`, for example:
+For local `StageEdit` asset spawning, register prepared prototype IDs in
+`project.toml`, for example:
 
 ```toml
 [runtime_prototypes.specimen]
@@ -445,7 +467,17 @@ A returned ticket establishes queue acceptance. The terminal callback reports
 initialization. Do not poll the same ticket while the callback owns it.
 Handle synchronous rejection separately from terminal failure, and expect
 pending work to be canceled if its requester stops or disappears. See
-[spawn contracts](behavior-sdk.md#reference-spawning-and-callbacks).
+[spawn contracts](behavior-sdk.md#referencepayload-spawning-and-callbacks).
+Polling a callback ticket does not cancel the promised callback or free its
+reservation before delivery. `StageEdit::spawn_payload(...)` uses a real loaded
+payload arc and the polling `SpawnTicket` lifecycle; there is currently no
+payload-async wrapper. Core-catalog payload spawning is a different API below.
+
+`StageEdit::set_widget_value` now updates a button's caption as well as string
+readouts. `set_widget_image` assigns/clears an existing `IdtxWidgetImage`, with
+host asset-resolution policy. Both author local session opinions. Rectangular
+button `idtx:widget:size` is panel-normalized, not metres or raster pixels;
+radial sectors ignore it. Numeric fields support display precision 0..16.
 
 Named events are deferred targeted emissions or broadcasts. Use
 `events::post(live_target, name, bytes)` for validated explicit targeting, and
@@ -455,6 +487,8 @@ nonempty and at most 256 bytes; payloads are at most 64 KiB. The existing
 Receivers read the current name/payload during `on_event`; getters return
 true lengths, so check buffer bounds before decoding. The envelope has target,
 name and bytes; it has no general sender-aware routing metadata.
+Posting/broadcasting stays within the local host and does not replicate events
+to Core participants.
 
 Declare actor clips with USD `idtx:animation:contractVersion`, `idtx:animation:clipNames`
 and per-name start/end/channel/targets/source opinions. Use `clip(label)` for
@@ -470,10 +504,26 @@ Named clips and anonymous discovered groups coexist. Lifecycle events include
 animation.completed/interrupted/failed and are delivered to bindings
 on the clip owner. Their JSON payload includes owner, clip, channel, run_id
 and error. Delivery is bounded; status remains queryable if an event is dropped.
+The separate `animation.command` notice returns sequence, target, clip, applied
+and error to the issuing attachment; it reports command application, not a
+sampled pose or play-run completion.
 Do not carry its owner handle across level teardown. There is still no public
 clip catalog enumeration, marker subscription or arbitrary attribute watch.
 Use the [complete animation and routing exercise](../tutorial/06-animation-and-routing.md)
 and [SDK reference](behavior-sdk.md) for exact declaration and status contracts.
+
+`ctx.animations().asset_on(collision_body)` discovers the timeline below an
+eligible asset placement root. It uses the same transport/status surface and
+preserves outer placement. Static assets have no timeline. On shared content
+this is local presentation only; it does not synchronize animation with peers.
+
+Native `PointInstancer` updates use `set_point_instances` or
+`set_point_instancer_visibility`, then consume `StageEditTicket` through
+`edit_status`. IDs are signed native identities, never entities. Maximum pool:
+4096 instances / 256 prototypes, subject to argument/queue budgets; use
+`[behavior.limits].argument_bytes` when the default 64 KiB is insufficient.
+After commit, `ctx.render().set_point_instance_opacities()` provides bounded
+frame-local fading with `overlay`; reissue each frame, preserving native masks.
 
 `ctx.level().goto("lab")` uses a cooked level ID derived from a registered
 level's file stem. A path such as `levels/lab.usda` is not the API target.
@@ -490,6 +540,49 @@ The binding's `net` grant, project policy, and supplied runtime network support
 must all allow the request. HTTP and spawn dispatchers currently discard
 callback return errors; handle and log failures inside those callbacks.
 Never put credentials in USD context or log them.
+
+## Multiplayer and shared content
+
+Follow the [multiplayer chapter](../composition/multiplayer.md) for exact setup
+and two-client checkpoints. Keep the following contracts explicit:
+
+- Require compatible remote-enabled Conductor/Runtime, Core `embedded-v1`
+  support, `[build].extra_features = ["remote"]`, permitted hosts/private hosts
+  and the exact Core `auth_origins`. `multiplayer` does not substitute for Core
+  `read`, `edit`, `presence_read` or `presence_publish` permissions.
+- Create stage, create session, validate selection and join are distinct
+  requests. `CollaborativeRuntime` and `CollaborativeEdit` are exact stored
+  modes; `Persistent`/`Ephemeral` are independent lifetimes. SDK-created
+  sessions disable automatic source publication.
+- Carry only origin/session ID through level state. Join in the destination
+  workspace, at one existing active empty holder without references/payloads.
+  Keep local coordinator/player/widgets outside the protected mount and its
+  placement static. Use the running composition's actual holder path.
+- `multiplayer::Ticket` is originating-instance-only. Poll once per update;
+  `None` is pending, `Some` consumes a complete terminal response. Check
+  `is_success()` before `decode`; failures normally contain JSON `message`.
+  Small buffers fail without consuming. Bounds: 8192-byte requests, 64 KiB
+  results, 16 outstanding/unconsumed tickets across multiplayer and scene edits.
+- `scene_edit().spawn_primitive/set_transform/set_active` route by live target.
+  `spawn_payload` takes a Core catalog asset path and `apply_api` a supported
+  single-apply schema; both currently need shared targets. Local prototypes
+  instead use `stage_edit()` and registered IDs. Shared creation's `ReadyPrim`
+  arrives only after Core acceptance, replica application and projection.
+- Never fall back to local writes after a shared failure. Protected mounts,
+  contents and affected ancestors reject legacy local mutation/physics. Shared
+  payloads cannot install local behaviors, player/input metadata or cameras.
+- Presence starts explicitly after runtime join readiness, using the actual
+  locally controlled head entity. The current publisher sends a head pose,
+  not a player-root/full-body/hand-joint rig. Peer capsules are trusted local
+  presentation. `avatars(false)` does not stop publication; use
+  `deactivate_presence`. Read scene readiness and presence status separately.
+- Reconnect replaces the replica: discard old handles, await ready and
+  reactivate presence. Never replay a create/edit whose remote outcome is
+  unknown. Browse after uncertain stage/session creation.
+- Complete `leave()` before logout or travel while credentials/coordinator are
+  live. Leave affects this membership only, not session content/publication or
+  other users. Teardown retires local tickets but does not undo accepted Core
+  mutations. Native multiplayer/scene-edit APIs return `Unsupported`.
 
 ## Verification and evidence
 

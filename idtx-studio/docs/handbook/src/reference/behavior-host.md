@@ -52,11 +52,12 @@ binary. Obtain the appropriate target runtime from the app distributor.
 | `input` | Named/source-filtered input reads, action resolution and modal capture. |
 | `scene_query` | Prim lookup/hierarchy, visibility, composed relationships, curve queries and selected custom data. |
 | `xform_write` | Bridge transform writes; also enables transform reads. |
-| `stage_edit` | Deferred USD session-layer edits and prepared reference spawning. |
+| `stage_edit` | Local USD session-layer edits, prepared reference/payload spawning, PointInstancer transactions and local `scene_edit()` targets. |
+| `multiplayer` | Core discovery/lifecycle/presence and shared `scene_edit()` targets, additionally constrained by project policy and Core permissions. |
 | `events` | Named event posting and current-event reads. |
 | `xr_hmd` | Tracked pose, recenter, hand, and source snapshots. |
-| `playback` | Deferred clip transport and bounded status queries. |
-| `overlay` | Transient render feedback and drawing. |
+| `playback` | Deferred clip/asset-timeline transport and bounded status queries. |
+| `overlay` | Transient render feedback, drawing and PointInstancer opacity overrides. |
 | `physics` | Runtime rigid-body lookup and suspend/resume. |
 | `auth_write` | Write/revoke credentials within authorized origin scopes. |
 | `net` | Asynchronous host HTTP, additionally constrained by policy. |
@@ -75,6 +76,13 @@ required, missing, and unused grants. It checks the actual WASM imports against
 the configured host interface without executing the behavior. A successful
 **Cargo Check** establishes source compilation only; it does not establish
 correct grants.
+
+The target-aware scene-edit import can link with either `stage_edit` or
+`multiplayer`, but the host checks the actual target's domain when applying a
+request. Grant both if a behavior edits both domains. **Verify capabilities**
+preserves explicitly configured local/shared grants for that facade; an import
+probe cannot infer which destinations the behavior will select. Passing that
+check does not establish Core ACL rights or runtime remote support.
 
 Use the exact tokens in the table. Unknown authored USD capability tokens may
 be ignored rather than rejected, so a typo can leave a required operation
@@ -107,6 +115,10 @@ the underlying player cannot accidentally act on the same press. Retain one
 token per open menu rather than acquiring on every frame, check `active()`,
 and release on close. Tracking loss, unavailable targets and teardown also
 expire ownership. Input capture shares the host's bounded work accounting.
+Its pre-input pass receives at most half the remaining aggregate resources.
+An exhausted capture sweep rotates its starting owner and skips the next
+capture pass so ordinary hooks/callbacks can progress; retained claims still
+arbitrate before normal input is consumed.
 
 Authored context changes reconcile by reattaching only the affected binding.
 Its instance fields reset and attach/start hooks run again; configuration is
@@ -162,6 +174,13 @@ pending operations, 16 MiB retained queue bytes, and 256 live instances.
 Variable-length arguments default to a 64 KiB ceiling. A dispatch batch allows
 1024 guest hook calls and 8192 recipient/export visits.
 
+The project-level `[behavior.limits].argument_bytes` override raises or lowers
+the command-argument cap; zero selects the default. A 4096-entry PointInstancer
+placement request needs more than 64 KiB, so configure its budget explicitly.
+Instancer edits have at most 64 outstanding tickets per instance; terminal
+`edit_status` reads consume them. Opacity overrides use the frame-local render
+queue instead of the USD edit/result channel.
+
 HTTP has an eight-request in-flight cap per instance and a default 1 MiB host
 response ceiling, also clamped by network policy. The guest's callback
 registry has its own bounded table. Widget registration is also bounded
@@ -185,18 +204,83 @@ commands; the session applies them and performs the relevant hydration path.
 Structural edits update topology as well as rendering state. Native SDK
 stubs do not exercise that pipeline.
 
-Prepared reference spawn work carries requester identity/generation, context,
+Prepared reference/payload spawn work carries requester identity/generation, context,
 connections, and an opaque ticket. Syntax and byte limits are validated before
 queueing; the session validates registration, selected parent, subtree scope,
 and compatible connection types during application. `Projected` does not
 imply every spawned behavior has initialized. `Ready` requires those bindings
 to finish attachment and, during play, startup.
 
-Callback spawning routes a terminal result to a registered function and
-removes that handler. Requester stop/removal clears pending owned work, and an
+Reference callback spawning routes a terminal result to a registered function
+and removes that handler. Polling an async ticket first does not cancel its
+callback or release the retained callback reservation; pending statuses and
+undelivered callbacks count together toward the 64-ticket bound. Delivery can
+wait for a later dispatch budget. Prefer callback ownership or polling for a
+given request. `StageEdit::spawn_payload` currently exposes polling only and
+loads the prepared asset's real USD payload arc before projection.
+
+Requester stop/removal clears pending owned work, and an
 unobservable pending spawn is removed rather than left orphaned. Use the
 [spawning exercise](../tutorial/05-spawning.md) to configure a concrete parent
 and a prepared prototype registration.
+
+## Shared-domain authority and readiness
+
+`ctx.multiplayer()` queues typed control work; networking, credentials,
+WebSocket synchronization and USD preparation run in the native host outside
+guest hooks. The current service requires runtime authoring and remote support.
+A matching host without those optional features returns `Unsupported` for
+unsupported work. Native SDK multiplayer and target-aware scene-edit stubs
+also return `Unsupported`.
+
+| Bound | Current value |
+|---|---|
+| Encoded request | 8192 bytes. |
+| Terminal response | 64 KiB; oversize results become an explicit failure. |
+| Outstanding/unconsumed tickets | 16 per behavior, shared by multiplayer and `scene_edit()`. |
+| Catalog page size | 1..64 entries, zero-based pages; large descriptors can require smaller pages. |
+| Control worker capacity | Eight jobs per service and eight ordinary control workers process-wide. |
+| Embedded mounts | One per local session. |
+| Prepared peer snapshot | Up to 128 remote head-bearing participants, excluding self. |
+
+Admission reserves request/result capacity until consumption or cancellation,
+including while a worker owns the request. Polling a pending ticket preserves
+it; a complete terminal copy consumes it. Insufficient guest output space fails
+without consumption. Tickets are originating-store-only and are retired when
+that behavior stops/detaches. An already sent remote mutation can have an
+indeterminate or accepted outcome after its requester disappears; teardown is
+not a server rollback.
+
+The host reserves the shared mount before preparation. Local writes cannot
+move, hide, replace or remove that holder, its contents, or an ancestor that
+would affect it. Child creation beside the mount can still be local. Shared
+targets use `scene_edit()` plus `multiplayer` and Core edit rights; loading or
+disconnection never turns them into local targets. `spawn_payload` and
+`apply_api` on the scene-edit facade currently require shared destinations;
+the local implementation supports primitive creation, transforms and active
+state. Legacy stage/bridge writes and physics commands cannot bypass this rule.
+
+Join success waits for authoritative initial synchronization and projection.
+Shared mutation success waits for its canonical Core result, replica
+application and projection; creation then returns `ReadyPrim`, not a raw
+server entity. Incoming content is validated as data-only, and authored
+behaviors inside protected content do not attach. Local `serverAuthoritative`
+metadata cannot grant remote execution or server permissions.
+
+Presence activation is separate from scene readiness. The current host
+publishes the selected local entity as the head and presents peers with trusted
+local capsules. Pose throttling/failure is reported independently from scene
+connection/readiness; it does not automatically stop editing. Avatar visibility
+does not control publishing. Normal SDK events and animation playheads remain
+local to each host.
+
+`reconnect()` replaces the replica from authoritative state and requires fresh
+handles/presence activation. It never replays edits with unknown outcomes.
+Complete `leave()` before clearing credentials or travelling away: it cancels
+pending joins, releases this membership and removes its local mount without
+ending the session or publishing source content. See the
+[multiplayer chapter](../composition/multiplayer.md) for composition rules,
+exact-origin setup, persistence and two-client acceptance.
 
 ## Host-level events and playback
 
@@ -249,6 +333,19 @@ supports authored named clips, status reads and these lifecycle notices. Clip
 catalog enumeration, arbitrary marker subscription, attribute watches and
 generic sender-aware routing are still absent.
 
+`animation.command` is separate command feedback to the issuing attachment,
+with JSON `sequence`, `clip`, `target`, `applied` and `error`. It reports the
+drained command's application result before later sampling. An existing clip's
+status retains the latest command outcome for recovery from a dropped notice.
+
+`ctx.animations().asset_on(entity)` adds the reserved host-discovered asset
+timeline. It requires a collision-body owner with animated direct asset-child
+subtrees and uses the same deferred transport/status surface. Shared content
+permits only this presentation-only timeline exception: the host samples
+descendants locally while keeping the outer placement and remote USD unchanged.
+Ordinary protected-content clip transport remains denied. Static assets report
+no timeline. See [asset playback](behavior-sdk.md#asset-timeline-playback).
+
 ## Relationship, curve and widget snapshots
 
 Relationship queries read the forwarded targets prepared from native USD
@@ -288,6 +385,9 @@ panel raster. See [widget APIs](behavior-sdk.md#panel-backgrounds-pointer-identi
    **Preview > Preview in Desktop** for the player/input/physics path.
 5. Build a desktop experience and test travel/spawning against its generated
    `run.toml` registry. Repeat acceptance on every supported target device.
+6. For multiplayer, use two instances of the cooked experience with matching
+   Core permissions. Verify authoritative edits, presence, leave and reconnect
+   independently, including a lost acknowledgement and stale-handle recovery.
 
 Neither inspector check executes the behavior. A correct import report cannot
 establish valid scene paths, typed context, event receiver logic, or a Ready

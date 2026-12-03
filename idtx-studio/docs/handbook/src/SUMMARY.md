@@ -16,6 +16,7 @@
   - [Optional: authored clips and event routing](tutorial/06-animation-and-routing.md)
   - [Optional: reuse a shared Rust module](tutorial/07-shared-modules.md)
 - [4. Compose players and levels](composition/player-and-levels.md)
+  - [Add multiplayer to an experience](composition/multiplayer.md)
 - [5. Test at each boundary](testing.md)
 - [6. Cook and inspect the payload](delivery/cooking.md)
 - [7. Package for target devices](delivery/targets.md)

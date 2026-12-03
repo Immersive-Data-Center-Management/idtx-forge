@@ -16,14 +16,23 @@ Diagnose the boundary where the result first differs from your expectation. Keep
 | Cargo Check fails | Full diagnostic, Rust PATH, SDK path and WASM target | Fix source/macro errors, install the guest target or restore the matching bundled SDK |
 | Module checks but cannot attach | Binding kind, imports, grants and runtime compatibility | Match runtime/editor kind and declared capabilities; recompile with the supplied SDK |
 | Query works but transform does not change | Deferred edit path and valid target | Use StageEdit for hydrated USD poses; inspect runtime diagnostics and next-frame result |
+| A pose changes scale/axis after rehydration | Authored-local versus render/XR-world frame | Read `parent_relative_matrix()` and use the parent/world basis helpers; do not apply unit/up-axis correction twice |
 | Entity lookup differs in preview/cook | Composed owner namespace | Resolve named relatives of ctx.entity() and reacquire handles after travel |
 | Inputs never fire | Binding input declarations and input_map.toml | Check exact action names/types and delivered keyboard/controller/gesture sources |
 | Held button repeats an action | Pressed versus Held handling | Use a press edge for toggles and one-shot requests |
 | Spawn ticket exists but children are absent | Terminal Ready/Failed callback | Wait for Ready before querying; inspect prototype registration and context |
+| Shared spawn has a ticket but no usable entity | Core result and local projection | Poll the `multiplayer::Ticket`; decode `ReadyPrim` only after terminal success, then request follow-up edits |
+| Local edit rejects a shared object or its ancestor | Protected mount and target domain | Use `scene_edit()` for supported shared operations with `multiplayer` and Core edit rights |
 | Travel fails in preview | Active-level preview versus full registry | Run the cooked experience and confirm exact level IDs in run.toml |
 | Body refuses to fall | PhysicsScene, collider/body APIs and pose ownership | Test Runtime; remove conflicting animation/behavior ownership from a dynamic body |
 | Requested convex hull does not collide | Prepared hull arrays | Bake hull data during authoring; runtime does not synthesize missing hulls |
 | HTTP denied or failed | Capability, allowed host/address and origin policy | Use async APIs; configure the intended endpoint and supplied Runtime support |
+| Multiplayer returns Unsupported or has missing imports | SDK/host edition and compiled remote/authoring support | Use matching remote-enabled packages; ABI 3 or a TOML feature entry alone is insufficient |
+| Core catalog is empty or join fails | Credentials, exact origin, ACL, stored mode, embedded profile/features | Refresh/validate the selected session; use an existing empty holder at its actual composed path |
+| Joined scene works but peers do not move | Presence activation result and `participants().presence` | Activate the locally controlled head after ready; check presence permissions, frame validity and throttled/delayed/failed diagnostics separately from scene readiness |
+| Reconnect produces duplicate objects | Retry policy for uncertain requests | Obtain fresh authoritative content and inspect it before issuing a new create; do not replay indeterminate edits |
+| Widget image/caption does not update | Child type/path, deferred application and resolver policy | Use an existing `IdtxWidgetImage`/button, panel-relative names and reachable permitted image assets |
+| Instancer placement request exceeds limits | Entry count, argument bytes and outstanding tickets | Configure `argument_bytes` for the bounded pool, consume terminal edit results and use mask/opacity updates for pulses |
 | Quest output has no APK | Build note and Android SDK/JDK discovery | Supply the packaging tools, inspect their error and test the installed APK |
 | Vision Pro deployment fails | Signing fields, paired device and Apple tool output | Correct certificate/profile/bundle ID and device pairing on the macOS build host |
 | Copied package fails | run.toml, module/assets/plugin/library closure | Rebuild the missing closure and copy the complete finished package |
@@ -54,10 +63,18 @@ Begin with Signal Room’s local geometry to establish a functional baseline. Ad
 | Geometry | Visible draws, instances and skinned content; reuse assets and trim unseen detail |
 | Lighting | Active lights, shadow cost and intended target views |
 | Guest work | Fuel, queued bytes, callbacks and in-flight HTTP; avoid unbounded per-frame work |
+| Shared sessions | Catalog/result sizes, outstanding tickets, initial snapshot/asset preparation, edit-to-projection latency and independent presence backoff |
 | Transitions | Composition time, peak overlap memory and masking scene; keep transfer content small |
 | Lifecycle | Suspend/resume, tracking recovery, thermals and source availability |
 
 Use metrics provided by your supplied Runtime or platform tools. The [capture guide](appendices/screenshots.md) describes optional runtime PNG capture; availability depends on that distributed binary. Retain resolution, adapter/device, Runtime release and action sequence with reports. An unavailable timing sample is not evidence of zero cost.
+
+Current animation sampling reuses classification/ownership data and narrow
+transform or skeletal-pose updates where eligible. Measure warm referenced and
+payload skeletal animation separately from first load or structural changes;
+mixed CPU/GPU skinning and collision updates can take different paths. Native
+instancer mask/opacity pulses reuse prototype resources, so avoid rebuilding
+placements or unchanged widget text every frame when only presentation changes.
 
 The current cook stores some build settings without carrying them into generated runtime configuration; see [project settings](composition/project.md). Verify observed behavior and performance rather than assuming a configured frame-rate value is enforced.
 

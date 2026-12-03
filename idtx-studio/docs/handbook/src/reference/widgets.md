@@ -1,8 +1,65 @@
 # Polygon panels, radial menus and input routing
 
-The base [Signal Room console](../example/usd-files.md) demonstrates rectangular buttons and a readout. Current packages also support polygon clipping, radial button layout, explicit pointer identity, panel-background clicks and programmatic navigation. This page supplies a small extension using the same project and pointer.
+The base [Signal Room console](../example/usd-files.md) demonstrates rectangular buttons and a readout. Current packages also support explicit button sizing, dynamic captions/images, numeric precision, polygon clipping, radial button layout, explicit pointer identity, panel-background clicks and programmatic navigation. This page supplies a small extension using the same project and pointer.
 
 There is no dedicated radial/polygon widget editor in this edition. Edit the USD properties in a text editor, reopen the layer in Conductor, check the behavior and use Runtime preview for interaction. A rendered panel alone does not create pointer routing or logical input bindings.
+
+## Rectangular button size and numeric precision
+
+`IdtxWidgetButton` now has `float2 idtx:widget:size`. Its components are
+fractions of the **full owning panel's width/height**, independent of raster
+resolution; panel size itself is in world units. For example, inside a panel:
+
+```usda
+def IdtxWidgetButton "Connect"
+{
+    string idtx:widget:label = "Connect"
+    float2 idtx:widget:position = (0.1, 0.2)
+    float2 idtx:widget:size = (0.4, 0.12)
+}
+```
+
+Each positive finite size component overrides that axis's automatic extent.
+Zero, negative or nonfinite components retain automatic sizing, so `(0, 0)`
+preserves existing layouts and one axis can remain automatic. Extents start
+at the authored/automatic position and clip to the panel or containing layout.
+Drawing and hit testing use the same bounds. Radial containers ignore these
+rectangular sizes and determine sector geometry themselves.
+
+`IdtxWidgetFieldFloat` and `IdtxWidgetFieldDouble` support integer
+`idtx:widget:precision` from 0 to 16 decimal places. Missing/negative values
+use 3; larger values clamp to 16 with a diagnostic. This formats the displayed
+text without changing the authored numeric value.
+
+## Update captions and images
+
+A panel behavior with `stage_edit` can update the Connect caption and an
+existing `IdtxWidgetImage` child named Thumbnail:
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+
+fn show_connection(ctx: &Ctx, caption: &str, image_asset: &str) -> Result<()> {
+    ctx.stage_edit().set_widget_value("Connect", caption)?;
+    ctx.stage_edit().set_widget_image("Thumbnail", image_asset)
+}
+```
+
+`set_widget_value` writes `idtx:widget:label` for a button, and a string
+`idtx:widget:value` for a string readout. `set_widget_image` writes the image
+asset; `""` clears it. Author the image element first: this method cannot
+create a child or turn another prim type into an image. Use panel-relative
+paths such as `Cards/Thumbnail`. The SDK bounds child paths to 256 bytes and
+image strings to 4096 bytes; traversal segments and control characters in the
+asset are rejected.
+
+Both calls enqueue session-layer changes; updates appear after reconciliation.
+HTTP thumbnails use the normal asset resolver, permitted network hosts and
+exact-origin host credentials, including authenticated Core assets. The
+behavior needs `stage_edit` for assignment, not a `net` grant merely to assign
+the image URL. The supplied Runtime still needs remote resolution support.
+Keep secrets in `ctx.widget().set_value/value` transient fields; neither button
+captions nor authored image URLs are credential storage.
 
 ## Add the extension to Signal Room
 
@@ -98,6 +155,11 @@ def Xform "World"
 Polygon vertices are normalized top-left-origin panel coordinates in [0,1]; indices are zero-based triangle triples, accepting either winding. Every triangle must be nondegenerate. Limits are 4096 vertices and 8192 triangles. Both arrays empty retain the original rectangle. Invalid topology creates an empty surface, with no rectangular fallback.
 
 All child drawing and interaction are clipped to the triangulated surface. Concavities, separate pieces and holes work when the supplied triangles encode them. Background opacity affects only the background; panel/element opacity has its own hierarchy. A transparent background makes the radial panel's corners, gaps and center visually transparent, but does not itself turn the rectangular panel into a ring-shaped interaction surface. Use polygon topology when a matching interaction hole is required.
+
+Polygon coverage is cached independently of caption/value changes. Duplicate
+triangles are folded; the outline work budget is 1,048,576 triangle scanlines
+at a maximum 4096-pixel axis. An over-budget outline is diagnosed and empty for
+both rendering and picking. Reduce topology/resolution before increasing it.
 
 ## Handle menu and background clicks
 
@@ -199,6 +261,35 @@ Gap angle defines constant perpendicular spacing between sector edges at the inn
 `Widgets::navigate(panel, container, previous, stick, step)` returns a stable panel-relative child path. Pass `step` +1/-1 to cycle by keyboard, as above; pass zero with a Y-up stick value for radial selection. Retain the previous path for hysteresis. `highlight(panel, path)` adds transient feedback, with empty path clearing it. `activate(panel, path, source, confirm)` requires an explicit confirmation edge and validates visibility, membership, clipping and enabled state. Native stubs select nothing and do not dispatch callbacks.
 
 For a modal menu that must temporarily own controller actions, use the [input capture contract](behavior-sdk.md#input): acquire a `CaptureToken` in `on_input_capture`, retain it while open and release/drop it on close. Scope actions to the actual source with `Action::from_source`. An ordinary always-visible panel, as above, does not need modal capture.
+
+## Attach a panel in the correct coordinate frame
+
+Panels inherit their composed parent transforms and effective USD visibility,
+including through grouping prims. A controller-attached menu should follow
+that controller's world frame while writing its own parent-local USD pose.
+The transform helpers account for stage units/up-axis even for a top-level panel:
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+
+fn follow_controller(
+    ctx: &Ctx, panel: Entity, controller: Entity, offset_marker: Entity,
+) -> Result<()> {
+    let offset = offset_marker.parent_relative_matrix()?;
+    let world = controller.world_matrix()? * offset;
+    let local = panel.parent_world_matrix()?.inverse() * world;
+    if !local.is_finite() { return Err(ErrorCode::InvalidArgument.into()); }
+    ctx.stage_edit().set_transform(panel, &Transform::from_matrix(local))
+}
+```
+
+Grant `scene_query` and `stage_edit`; supply a local panel and a marker whose
+effective parent-relative pose is intended as a controller-space offset.
+Resolve these entities through composed relationships. Do not repeat metre or
+axis conversions after the parent-relative calculation. Direct stick navigation
+and explicit confirmation let the same controller operate its attached menu;
+its rigidly attached ray usually cannot point back at that panel. A second hand
+can independently use `handle_from`.
 
 ## Distinguish occlusion from callback delivery
 

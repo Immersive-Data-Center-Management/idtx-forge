@@ -28,7 +28,7 @@ For a new experience, choose **Project > New Project…**. **File > New…** cre
 | `project.toml` | Name, level registry, startup level, player stage, shared layers, network policy and build configuration. |
 | `levels/*.usda` | Level composition, geometry, lighting and behavior attachments. |
 | `assets/` | Reusable USD assets, textures and other referenced content. |
-| `behaviors/*.rs` | Single-file Rust behavior source compiled by Conductor against its supplied SDK. |
+| `behaviors/*.rs` | Rust behavior entries and helper modules compiled by Conductor against its supplied SDK. |
 | `input_map.toml` | Physical keyboard, mouse, controller and gesture bindings for logical actions. |
 | `xr_controllers.toml` | Optional device-to-controller-mesh mapping. |
 | `extensions/` | Optional additions to this book's example. |
@@ -84,6 +84,10 @@ Open **Project > Settings… > Levels**. Use **New Level…** to create a stage 
 
 Set **Start level** and, if needed, **Transfer level** here. Registering levels enables packaging and transition lookup. Your behavior decides when to change levels.
 
+Stage/prototype suggestions load in the background. Use **Refresh assets** in
+Project Settings after adding or editing files outside Conductor; a temporarily
+empty suggestion list does not remove configured manifest entries.
+
 Give level files distinct, simple names such as `hub.usda` and `lab.usda`. Cooked IDs come from their file stems and are case-sensitive: this example requests `hub` and `lab`. Invalid USD-name characters are sanitized and duplicate stems receive suffixes. Inspect the generated `run.toml` after cooking to confirm the final IDs. Renaming a source level can require updating behavior configuration.
 
 ## Import reusable assets
@@ -98,7 +102,9 @@ The importer chooses an unused name and reports dependency problems. To retain a
 
 ## Configure optional capabilities
 
-Signal Room is offline. A networked experience needs both the behavior's `net` capability grant and the project-wide network policy. They are separate settings. For example:
+Signal Room is offline. Behavior HTTP needs the `net` grant; Core lifecycle and
+shared edits use `multiplayer`. Both also need the project-wide network policy
+and appropriate supplied Runtime support. For an HTTP integration:
 
 ```toml
 [network]
@@ -114,6 +120,14 @@ http_inflight = 8
 ```
 
 `private_hosts` explicitly permits designated private-network hosts. `auth_origins` grants credential sharing to specified origins, including scheme and effective port. An allowed host alone does not grant credentials. Zero limit overrides select runtime defaults: 2 MiB deferred work, 1 MiB HTTP response reservation and 8 concurrent asynchronous requests per behavior. See [host capability and network contracts](../reference/behavior-host.md).
+
+The [multiplayer chapter](multiplayer.md#prepare-the-package-and-core-connection)
+provides an exact-origin Core configuration with `extra_features = ["remote"]`,
+local login/lobby/workspace levels and separate membership permissions. There
+is no saved membership or remote mount in `project.toml`; the local destination
+behavior joins after travel. The `[behavior.limits].argument_bytes` override
+also supports larger [PointInstancer updates](../reference/behavior-sdk.md#bounded-pointinstancer-updates)
+than the default 64 KiB argument cap.
 
 Build settings used by the current cook include `extra_features`, `loose_levels`, device texture profiles, APK assembly SDK/JDK roots and visionOS signing fields. **`msaa`, `target_fps`, `player_kind` and `player_locomotion` are stored but are not carried into generated `run.toml` by the current cook.** Configure the player through its authored stage/behaviors and verify the actual runtime result. `extra_features` declares required runtime support; the packaged application cannot add features to an already supplied native runtime.
 

@@ -172,5 +172,61 @@ For another iteration, attach a small behavior to `/Specimen` that reads the
 typed context and deliberately returns an initialization error for invalid
 data. Verify that the requester receives `Failed`, rather than treating a
 projected-but-uninitialized specimen as `Ready`. The
-[SDK spawning reference](../reference/behavior-sdk.md#reference-spawning-and-callbacks)
+[SDK spawning reference](../reference/behavior-sdk.md#referencepayload-spawning-and-callbacks)
 documents optional connections and the polling alternative.
+
+## 6. Use a payload arc when needed
+
+The current `StageEdit::spawn_payload` uses the same registered prototype and
+typed context, but authors a real USD payload arc and loads it before reporting
+readiness. It is a polling API; the supplied reference-callback example above
+can be adapted with helpers like these:
+
+```rust
+use idtx_behavior_sdk::prelude::*;
+
+#[derive(Serialize)]
+#[serde(crate = "idtx_behavior_sdk::serde")]
+struct PayloadContext {
+    label: &'static str,
+    room: &'static str,
+}
+
+fn request_payload(ctx: &Ctx, parent: Entity) -> Result<SpawnTicket> {
+    let pose = Transform {
+        translation: Vec3::new(1.8, 1.2, -3.0),
+        ..Transform::default()
+    };
+    ctx.stage_edit().spawn_payload(
+        parent, "Specimen", "specimen", &pose,
+        &PayloadContext { label: "Signal specimen", room: "lab" },
+    )
+}
+
+fn poll_payload(ctx: &Ctx, ticket: SpawnTicket) -> Result<Option<Entity>> {
+    let result = ctx.stage_edit().spawn_status(ticket)?;
+    match result.status() {
+        SpawnStatus::Ready => Ok(Some(Entity::from_wire(result.entity))),
+        SpawnStatus::Failed => Err(result.error().into()),
+        _ => Ok(None),
+    }
+}
+```
+
+Retain the ticket in a behavior field, call `poll_payload` on later updates,
+and clear that field on terminal success/failure. `None` means Accepted or
+Projected, not ready. Successful terminal reads consume the result. Request
+only one specimen at that child name. The current SDK has no payload-async or
+payload-with-connections wrapper; use the reference callback forms when those
+contracts fit. An older ABI-3 host without the payload extension rejects it
+rather than silently creating a reference.
+
+Reference callbacks remain scheduled if their ticket is also polled: polling
+does not cancel delivery or free its callback reservation. Prefer one model
+per request and account for delayed callback delivery under budget pressure.
+
+For [multiplayer shared payloads](../composition/multiplayer.md#wait-for-usable-shared-content),
+use `ctx.scene_edit().spawn_payload(parent, catalog_asset, &pose)` instead.
+That method accepts Core's asset path, requires a ready shared parent and Core
+edit permission, and yields `multiplayer::Ticket`/`ReadyPrim`. It does not use
+this project's prototype ID, typed spawn context or callback registry.

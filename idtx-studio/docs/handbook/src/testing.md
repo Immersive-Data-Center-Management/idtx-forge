@@ -34,7 +34,7 @@ Start edits by selecting the owning prim and using **Inspector > Behavior > Crea
 
 rust-analyzer’s checks on save give early source diagnostics. Inspector Cargo Check validates saved source compilation. Verify capabilities builds the guest and compares its imports with the binding’s authored grants. Fix source errors, missing Rust targets, unsupported APIs or missing grants at this boundary. Editor completion and diagnostics do not replace these binding checks; neither Inspector control executes on_start, tests a scene lookup or performs gameplay.
 
-A grant is only one part of authorization. HTTP also needs the project network policy and compatible Runtime support. XR/physics methods need an actual backend and scene setup. Deferred operations can be accepted by the queue and still fail when applied. [Host contracts](reference/behavior-host.md) explain these distinctions.
+A grant is only one part of authorization. HTTP also needs the project network policy and compatible Runtime support. Multiplayer adds exact-origin credentials, matching Core features and membership permissions. XR/physics methods need an actual backend and scene setup. Deferred operations can be accepted by the queue and still fail when applied. [Host contracts](reference/behavior-host.md) explain these distinctions.
 
 ## 3. Run the active level
 
@@ -68,6 +68,30 @@ Choose **Build > Build Desktop Experience**, confirm the latest build completed,
 | Copy the entire finished package elsewhere and repeat | Assets, WASM, plugins and native libraries resolve from the copied package |
 
 Inspect generated run.toml to confirm hub/lab IDs and payload-relative level paths. Keep the source project closed during relocation testing. If practical, test on a clean machine where the authoring project and SDK were never installed. The delivered player should not need Rust or Conductor.
+
+Runtime payloads retain compiled WASM/module bindings and strip behavior Rust
+sources/source attributes. Check the complete delivered closure, including
+prepared prototypes and nested packages, without relying on authored `.rs`
+paths being available at runtime.
+
+## Optional: verify multiplayer with two clients
+
+Run the [two-client acceptance sequence](composition/multiplayer.md#two-client-acceptance)
+against the complete cooked login/lobby/workspace project. Record Core release,
+session ID/mode/profile and the permissions granted to each account alongside
+Conductor/SDK/Runtime versions.
+
+Check join readiness separately from presence activation and connected-socket
+status. Verify shared creation only after its `ReadyPrim` response, then test
+follow-up edits, a late joiner, rejected edits and a disconnect during an admitted
+request. Reconnect must refresh handles and presence without replaying uncertain
+edits. Leaving one client must keep the other client and persistent content
+usable. Avatar visibility and pose publishing need independent checks.
+
+Use a reachable server address on physical devices, test mixed coordinate
+metadata and head offsets, and confirm local menus/cameras remain locally
+controlled. Native SDK calls return `Unsupported` for multiplayer and
+target-aware scene editing; a native test cannot simulate these outcomes.
 
 ## 5. Test on each delivery device
 
@@ -112,7 +136,7 @@ cargo test --manifest-path tests/logic/Cargo.toml --target-dir .idtx/logic-tests
 
 The small workspace table keeps the harness independent of any surrounding Cargo workspace. Cargo writes output under .idtx/logic-tests in your writable project. You can use the same pattern for pure helpers in your own behaviors. Do not add this harness to USD attachments or copy its artifacts into a release.
 
-Native SDK wrappers return inert defaults: no camera, no live entity lookup, inactive input and inert writes. These tests prove calculations and decoding. Use WASM Runtime acceptance to establish callbacks, scene mutation, input dispatch, spawning and travel.
+Native SDK wrappers return defaults or explicit errors: no camera, no live entity lookup, inactive input and inert local writes; multiplayer/scene edits return `Unsupported`. These tests prove calculations and decoding. Use WASM Runtime acceptance to establish callbacks, scene mutation, input dispatch, spawning and travel.
 
 ## Record the result
 
@@ -122,11 +146,18 @@ For the newer APIs, add the acceptance checks below when your experience uses th
 |---|---|
 | Composed relationships | Resolve targets after references/payloads and forwarding; distinguish missing/empty/invalid/unloaded, partial forwarding and truncated output; retarget and refresh cached entities. |
 | Context updates | Edit valid context during authoring and observe reattachment/reset at reconciliation; malformed context reports an attachment failure. |
+| Parent-relative transforms | Round-trip hydrated top-level and nested poses in metre and non-metre/Y-up and Z-up stages; root-frame conversion must occur once, including after menu redraws or remote hydration. |
+| Reference/payload spawning | Test the actual composition arc, terminal readiness and requester cleanup; payload polling uses a prepared ID, shared payloads use Core catalog paths and their own tickets. |
+| Target-aware edits | Test local and shared destinations, each grant/permission, ReadyPrim before follow-up edits, explicit unready/disconnected failure and handle invalidation after reconnect. |
+| PointInstancer | Consume placement/mask commit results; use reordered/negative native IDs, invalid/oversize inputs and all-hidden/reveal cycles; reissue opacity per frame and verify authored/native mask fallback. |
 | Named clip playback | Validate owner/name/targets, range and channel; inspect later status, command error and run ID; exercise Pause/Stop/Release and ownership conflicts. |
+| Asset timelines | Play/stop a referenced/payload asset below a collision-body owner; placement stays fixed, static assets have no timeline, and shared playback remains local presentation. |
 | Playback events | Check completed/interrupted/failed on the clip owner; bounded event delivery can drop a message, so retain a status recovery path. |
 | Targeted named events | Bind a receiver through a USD relationship; verify ordered deferred delivery and that callback posts wait for a later sweep. |
 | Curve sampling | Verify selected batch, arc distance, endpoint clamping, composed scale and output frame; check short buffers and stale/unsupported curves. |
 | Source-aware widgets/input | Exercise desktop/left/right independently; verify background bubbling and distinct occluded/handled results; a modal capture must prevent unintended consumers and require release before confirm. |
+| Widget content/layout | Verify normalized button sizes at multiple resolutions, numeric precision, dynamic captions/images, authenticated image resolution, inherited transforms/visibility and matching drawn/hit bounds. |
+| Desktop keyboard | Test authored letter/digit/punctuation/function-key bindings in the packaged player, including press/hold/release and host-reserved shortcuts. |
 
 Follow the [animation and routing exercise](tutorial/06-animation-and-routing.md) and [widget reference](reference/widgets.md) for concrete setups. Native stubs do not establish these host outcomes.
 

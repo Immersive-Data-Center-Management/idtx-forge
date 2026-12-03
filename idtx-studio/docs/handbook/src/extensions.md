@@ -38,6 +38,12 @@ For behavior-controlled transport, use [the animation SDK](reference/behavior-sd
 
 The [complete animation and routing exercise](tutorial/06-animation-and-routing.md) adds an actor clip, composed relationship binding, request event, completion handling and settled status to the local experience workflow. Its files are fully listed in the book and included as a companion exercise.
 
+For an asset placed under an `IdtxCollisionBodyAPI` root, use
+[`ctx.animations().asset_on(root)`](reference/behavior-sdk.md#asset-timeline-playback)
+to play/stop its discovered composed timeline. Sampling affects the asset's
+children and preserves the outer placement. Shared assets permit this as local
+presentation; it does not synchronize animation with other participants.
+
 Keep sampled animation and the beacon’s rotation behavior on different transforms, or deliberately define their ownership. Accepted transport/edit commands acknowledge queueing rather than an immediately sampled pose.
 
 ## Add a dynamic physics prop
@@ -122,11 +128,27 @@ This writes a deferred session-layer string to a panel-relative IdtxWidgetFieldS
 
 For transient input or credentials, use ctx.widget().set_value/value instead of an authored display field; see [widgets](reference/behavior-sdk.md#widgets) for their capacity and lifetime. The [widget authoring reference](reference/widgets.md) adds radial sectors, polygon surfaces, clipped hit regions, background bubbling, explicit pointer sources and modal input ownership. `handle` reports occlusion; `handle_from` separates occlusion from actual handling.
 
+`set_widget_value` also changes an existing button's label. For image thumbnails,
+author an `IdtxWidgetImage` and update it with `set_widget_image(child, asset)`;
+HTTP images use the host resolver/origin policy. Rectangular buttons can author
+panel-normalized `idtx:widget:size`, and numeric fields support display
+precision 0..16. See [widget sizing and content](reference/widgets.md#rectangular-button-size-and-numeric-precision).
+
 ## Sample authored curves by distance
 
 Use `ctx.scene().curve(entity, curve_index)` to query a USD BasisCurves batch. The `scene_query` grant covers its metre arc length and allocation-free distance sampling. Length/input distances include composed scale and stage-unit conversion; output explicitly selects authored-local or normalized stage-world-metre coordinates. Clamp at endpoints or apply your own periodic wrapping. This lets a marker, camera cue or sampled drawing follow an authored path without copying a curve implementation into behavior code.
 
 The [SDK reference](reference/behavior-sdk.md) supplies complete curve examples, supported bases, error conditions and the 256-sample bound. Bind the curve through a composed USD relationship and convert the returned point into the correct parent-local frame before authoring a pose. Test scaling, stage units, animated geometry and removed/unloaded targets in Runtime.
+
+## Animate a native instance pool
+
+For repeated markers, author a native `PointInstancer` and prepare its prototypes.
+The Inspector can import a curve's baked `Placements` into its local arrays.
+Use [ticketed placement/mask updates](reference/behavior-sdk.md#bounded-pointinstancer-updates)
+for a bounded pool, wait for commit, then pulse native IDs with binary visibility
+or `ctx.render().set_point_instance_opacities()` for continuous fades. The latter
+uses `overlay`, lasts one behavior frame and avoids USD authoring. Keep per-ID
+coverage and authored native masks distinct; instances are not entity handles.
 
 ## Add live data with asynchronous HTTP
 
@@ -152,10 +174,20 @@ flowchart LR
 
 USD-authored OpenExec compute/dataflow is another integration path when the supplied distribution includes the relevant schemas, plugins and runtime support. This book does not supply a complete OpenExec graph exercise or promise its availability in every package. Use async behavior HTTP for the documented reproducible data path, and obtain the matching authoring reference before designing a compute graph.
 
-## Use remote assets or collaboration when supplied
+## Add a Core-backed shared workspace
 
 HTTP USD resolution and live editing collaboration are separate distribution capabilities. A reachable HTTP reference does not establish a collaboration session. Remote references can remain external through cooking, so verify the delivered player’s resolver, network/auth policy and offline behavior.
 
-The base example deliberately keeps every dependency local. For collaboration, use the connection workflow and supported edit operations documented by your distributed application/server release; the behavior SDK is not a general collaboration API. Check supported edits with two authoring sessions before relying on synchronization for production work.
+Follow the [multiplayer chapter](composition/multiplayer.md) to add local login,
+lobby and workspace levels. `ctx.multiplayer()` browses/creates/joins sessions
+and manages presence; `ctx.scene_edit()` routes supported local/shared edits.
+The supplied Runtime needs remote support, project origin policy and the
+participant's Core permissions. Keep local controls outside the protected
+shared mount and await initial readiness before editing or activating presence.
+
+The chapter covers mode versus persistence, prepared local prototypes versus
+Core catalog payloads, head-only presence, trusted peer visuals, explicit
+reconnect and leave-before-logout/travel. Use its two-client acceptance sequence
+to establish synchronization and recovery in the cooked experience.
 
 After each extension, repeat the relevant [testing boundary](testing.md), then rebuild and test the finished package. Provide your coding agent with the [agent contract](reference/agent-guide.md) so it works from supported APIs and the actual experience files.
