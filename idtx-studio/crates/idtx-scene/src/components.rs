@@ -86,8 +86,9 @@ pub enum VisibilityOverride {
 /// World-space axis-aligned bounding box, plus local-space extents.
 ///
 /// `minimum/maximum` are the world-space AABB (after the prim's world transform).
-/// `local_minimum/local_maximum` are the pre-transform local-space extents from
-/// `ComputeExtentFromPlugins`; use these with [`WorldTransform`] to build an
+/// `local_minimum/local_maximum` are local-space extents from
+/// `ComputeExtentFromPlugins`, or from the displayed deformation for skinned
+/// meshes; use these with [`WorldTransform`] to build an
 /// oriented bounding box (OBB) that respects prim rotation.
 #[derive(Debug, Clone, Component)]
 pub struct BoundsComp {

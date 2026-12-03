@@ -574,14 +574,14 @@ pub fn player_camera_block(fov_y_radians: f64, near: f64, far: f64, indent: &str
 }
 
 /// Total height (world metres) of the visual capsule proxy — a ~1.7 m body.
-const PAWN_CAPSULE_HEIGHT_M: f64 = 1.7;
+pub(crate) const PAWN_CAPSULE_HEIGHT_M: f64 = 1.7;
 /// Radius (world metres) of the capsule proxy.
-const PAWN_CAPSULE_RADIUS_M: f64 = 0.25;
+pub(crate) const PAWN_CAPSULE_RADIUS_M: f64 = 0.25;
 
 /// Standing eye height (world metres) of the desktop pawn — the `Head` Xform's
 /// vertical offset above the player origin (feet). ~1.5 m puts the camera at a
 /// typical adult eye level.
-const PAWN_EYE_HEIGHT_M: f64 = 1.5;
+pub(crate) const PAWN_EYE_HEIGHT_M: f64 = 1.5;
 
 /// Authors the desktop pawn's `def Xform "Head"` block at `indent`: an
 /// eye-height Xform ([`PAWN_EYE_HEIGHT_M`] up the +Y axis) holding the

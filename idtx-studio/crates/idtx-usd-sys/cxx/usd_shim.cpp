@@ -24,6 +24,7 @@
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/gf/vec2d.h>
 #include <pxr/base/gf/vec3d.h>
+#include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/vec4d.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/base/vt/value.h>
@@ -2790,6 +2791,7 @@ struct StageHandle::Impl {
     UsdStageRefPtr stage;
     // Host-owned lifecycle state, never sourced from authored USD metadata.
     std::set<SdfPath> embedded_mounts;
+    std::map<SdfPath, SdfLayerRefPtr> embedded_holder_opinions;
     bool embedded_intersects(const SdfPath& path) const {
         for (const auto& mount : embedded_mounts)
             if (path.HasPrefix(mount) || mount.HasPrefix(path)) return true;
@@ -3845,6 +3847,24 @@ void set_session_active(StageHandle& handle, rust::Str path, bool active) {
     });
 }
 
+static void validate_embedded_data(const UsdPrim& root) {
+    if (!root) throw std::runtime_error("embedded asset root is missing");
+    for (const auto& item : UsdPrimRange::AllPrims(root)) {
+        const auto type = item.GetTypeName().GetString();
+        if (type.rfind("Compute_", 0) == 0 || type.rfind("Idtx", 0) == 0 || type == "Camera" || type == "PhysicsScene")
+            throw std::runtime_error("embedded content contains a non-data runtime prim type");
+        for (const auto& schema : item.GetAppliedSchemas())
+            if (schema == TfToken("PhysicsRigidBodyAPI"))
+                throw std::runtime_error("embedded content cannot activate local rigid-body simulation");
+        for (const auto& property : item.GetAuthoredProperties()) {
+            const auto name = property.GetName().GetString();
+            for (const char* prefix : {"idtx:behavior", "idtx:player", "idtx:input", "idtx:camera", "idtx:level", "idtx:spawn"})
+                if (name.rfind(prefix, 0) == 0)
+                    throw std::runtime_error("embedded content contains local executable/player metadata");
+        }
+    }
+}
+
 void set_embedded_payload(StageHandle& handle, rust::Str mount, rust::Str layer, rust::Str root) {
     handle.impl_->access([&] {
         auto stage = handle.impl_->stage;
@@ -3853,13 +3873,25 @@ void set_embedded_payload(StageHandle& handle, rust::Str mount, rust::Str layer,
         if (!path.IsAbsoluteRootOrPrimPath() || path.IsAbsoluteRootPath() || !prim || !prim.IsActive())
             throw std::runtime_error("embedded mount must be an existing active prim");
         const std::string asset = to_std(layer);
+        auto restore_holder = [&] {
+            const auto found = handle.impl_->embedded_holder_opinions.find(path);
+            if (found == handle.impl_->embedded_holder_opinions.end()) return;
+            const auto session = stage->GetSessionLayer();
+            SdfChangeBlock block;
+            if (const auto spec = session->GetPrimAtPath(path)) {
+                const auto parent = path.GetParentPath().IsAbsoluteRootPath()
+                    ? session->GetPseudoRoot() : session->GetPrimAtPath(path.GetParentPath());
+                if (!parent->RemoveNameChild(spec)) throw std::runtime_error("could not restore embedded holder");
+            }
+            if (found->second->GetPrimAtPath(path) &&
+                (!SdfCreatePrimInLayer(session, path.GetParentPath()) || !SdfCopySpec(found->second, path, session, path)))
+                throw std::runtime_error("could not restore embedded holder opinions");
+            handle.impl_->embedded_holder_opinions.erase(found);
+        };
         if (asset.empty()) {
             if (handle.impl_->embedded_mounts.count(path) == 0)
                 throw std::runtime_error("only the host may remove an active embedded payload");
-            {
-                UsdEditContext edit(stage, stage->GetSessionLayer());
-                prim.GetPayloads().ClearPayloads();
-            }
+            restore_holder();
             handle.impl_->embedded_mounts.erase(path);
             return;
         }
@@ -3889,33 +3921,41 @@ void set_embedded_payload(StageHandle& handle, rust::Str mount, rust::Str layer,
         const auto replica_stage = UsdStage::Open(replica);
         const auto replica_root = replica_stage ? replica_stage->GetPrimAtPath(source_root) : UsdPrim();
         if (!replica_root) throw std::runtime_error("embedded replica root is missing");
-        for (const auto& item : UsdPrimRange::AllPrims(replica_root)) {
-            const auto type = item.GetTypeName().GetString();
-            if (type.rfind("Compute_", 0) == 0 || type.rfind("Idtx", 0) == 0 || type == "Camera" || type == "PhysicsScene")
-                throw std::runtime_error("embedded content contains a non-data runtime prim type");
-            for (const auto& schema : item.GetAppliedSchemas())
-                if (schema == TfToken("PhysicsRigidBodyAPI"))
-                    throw std::runtime_error("embedded content cannot activate local rigid-body simulation");
-            for (const auto& property : item.GetAuthoredProperties()) {
-                const auto name = property.GetName().GetString();
-                for (const char* prefix : {"idtx:behavior", "idtx:player", "idtx:input", "idtx:camera", "idtx:animation", "idtx:level", "idtx:spawn"})
-                    if (name.rfind(prefix, 0) == 0)
-                        throw std::runtime_error("embedded content contains local executable/player metadata");
-            }
-        }
+        validate_embedded_data(replica_root);
+        const auto source_mpu = UsdGeomGetStageMetersPerUnit(replica_stage);
+        const auto destination_mpu = UsdGeomGetStageMetersPerUnit(stage);
+        const auto source_up = UsdGeomGetStageUpAxis(replica_stage);
+        const auto destination_up = UsdGeomGetStageUpAxis(stage);
+        if (!std::isfinite(source_mpu) || source_mpu <= 0 || !std::isfinite(destination_mpu) || destination_mpu <= 0 ||
+            (source_up != UsdGeomTokens->y && source_up != UsdGeomTokens->z) ||
+            (destination_up != UsdGeomTokens->y && destination_up != UsdGeomTokens->z))
+            throw std::runtime_error("invalid embedded coordinate metadata");
+        const auto backup = SdfLayer::CreateAnonymous(".usda");
+        if (stage->GetSessionLayer()->GetPrimAtPath(path) &&
+            (!SdfCreatePrimInLayer(backup, path.GetParentPath()) || !SdfCopySpec(stage->GetSessionLayer(), path, backup, path)))
+            throw std::runtime_error("could not capture embedded holder opinions");
+        handle.impl_->embedded_holder_opinions[path] = backup;
         handle.impl_->embedded_mounts.insert(path);
-        bool installed = false;
-        {
+        try {
             UsdEditContext edit(stage, stage->GetSessionLayer());
-            installed = prim.GetPayloads().AddPayload(SdfPayload(asset, source_root));
+            if (!prim.GetPayloads().AddPayload(SdfPayload(asset, source_root)))
+                throw std::runtime_error("could not install embedded payload");
+            // USD composition does not convert source units/up-axis. This
+            // host-owned normalization also makes parent-inverse placement and
+            // subsequent shared transforms naturally use remote stage units.
+            if (source_mpu != destination_mpu || source_up != destination_up) {
+                const auto from = source_up == UsdGeomTokens->z ? GfVec3d(0,0,1) : GfVec3d(0,1,0);
+                const auto to = destination_up == UsdGeomTokens->z ? GfVec3d(0,0,1) : GfVec3d(0,1,0);
+                GfMatrix4d rotation(1), scale(1);
+                rotation.SetRotate(GfRotation(from, to)); scale.SetScale(source_mpu / destination_mpu);
+                auto xform = UsdGeomXformable(prim);
+                if (!xform.AddTransformOp(UsdGeomXformOp::PrecisionDouble, TfToken("idtxRemoteUnits")).Set(scale * rotation))
+                    throw std::runtime_error("could not normalize embedded units");
+            }
+            stage->Load(path);
         }
-        if (!installed) {
-            handle.impl_->embedded_mounts.erase(path);
-            throw std::runtime_error("could not install embedded payload");
-        }
-        try { stage->Load(path); }
         catch (...) {
-            { UsdEditContext edit(stage, stage->GetSessionLayer()); prim.GetPayloads().ClearPayloads(); }
+            restore_holder();
             handle.impl_->embedded_mounts.erase(path);
             throw;
         }
@@ -5222,6 +5262,24 @@ void append_skeleton_projection(
             //     VtArray allocations on every sampled frame. This keeps the
             //     projection's skinned_bounds contract intact while removing the
             //     dominant per-frame cost for GPU-skinned characters.
+            // Publish local deformed extents in the ordinary bounds record too.
+            // The bounds loop already visits every deformed point; making Rust
+            // skin the mesh again just to replace rest-pose plugin extents is
+            // redundant (and repeats again for every picking ray).
+            const GfMatrix4d mesh_world = xform_cache->GetLocalToWorldTransform(prim);
+            const bool local_bounds_valid = matrix_is_finite(mesh_world) &&
+                std::abs(mesh_world.GetDeterminant()) > 1e-30;
+            const GfMatrix4d world_to_mesh = local_bounds_valid ? mesh_world.GetInverse() : GfMatrix4d(1.0);
+            GfVec3d local_minimum(std::numeric_limits<double>::infinity());
+            GfVec3d local_maximum(-std::numeric_limits<double>::infinity());
+            const auto include_local_point = [&](const GfVec3d& world) {
+                if (!local_bounds_valid) return;
+                const GfVec3d local = world_to_mesh.Transform(world);
+                for (int axis = 0; axis < 3; ++axis) {
+                    local_minimum[axis] = std::min(local_minimum[axis], local[axis]);
+                    local_maximum[axis] = std::max(local_maximum[axis], local[axis]);
+                }
+            };
             if (cpu_fallback) {
                 VtVec3fArray deformed_points = points;
                 if (!rest_fallback &&
@@ -5245,6 +5303,7 @@ void append_skeleton_projection(
                     for (const GfVec3f& point : deformed_points) {
                         const GfVec3d world = skeleton_world.Transform(
                             GfVec3d(point[0], point[1], point[2]));
+                        include_local_point(world);
                         for (int axis = 0; axis < 3; ++axis) {
                             minimum[axis] = std::min(minimum[axis], world[axis]);
                             maximum[axis] = std::max(maximum[axis], world[axis]);
@@ -5290,6 +5349,7 @@ void append_skeleton_projection(
                                     effective[j].Transform(p);
                     }
                     const GfVec3d world = skeleton_world.Transform(deformed);
+                    include_local_point(world);
                     for (int axis = 0; axis < 3; ++axis) {
                         minimum[axis] = std::min(minimum[axis], world[axis]);
                         maximum[axis] = std::max(maximum[axis], world[axis]);
@@ -5303,6 +5363,18 @@ void append_skeleton_projection(
                             static_cast<float>(maximum[axis]));
                     }
                 }
+            }
+            if (local_bounds_valid && !rest_fallback &&
+                record.skinned_bounds_minimum.size() == 3) {
+                BoundsRecordRaw bounds;
+                bounds.path = rust::String(path.GetString());
+                for (int axis = 0; axis < 3; ++axis) {
+                    bounds.minimum.push_back(record.skinned_bounds_minimum[axis]);
+                    bounds.maximum.push_back(record.skinned_bounds_maximum[axis]);
+                    bounds.local_minimum.push_back(static_cast<float>(local_minimum[axis]));
+                    bounds.local_maximum.push_back(static_cast<float>(local_maximum[axis]));
+                }
+                out->bounds.push_back(std::move(bounds));
             }
             record.execution = rust::String(
                 rest_fallback ? "rest-pose"
@@ -5490,6 +5562,13 @@ ViewportProjectionRaw project_viewport_locked(
     // for every skinned mesh every frame kills performance. The renderer refreshes
     // joint matrices in place from the updated SkeletonPoseComp; nothing else needs to change.
     if (poses_only) return out;
+
+    // Exact deformed bounds were emitted alongside the skin bindings. Do not
+    // overwrite them with the mesh plugin's undeformed point extents below.
+    std::set<SdfPath> skinned_bounds_paths;
+    for (const auto& bounds : out.bounds) {
+        skinned_bounds_paths.insert(SdfPath(to_std(bounds.path)));
+    }
     
     std::size_t supported_direct_lights = 0;
     bool directional_shadow_requested = false;
@@ -5586,7 +5665,7 @@ ViewportProjectionRaw project_viewport_locked(
             out.visibility.push_back(std::move(record));
         }
 
-        if (prim.IsA<UsdGeomBoundable>()) {
+        if (prim.IsA<UsdGeomBoundable>() && skinned_bounds_paths.count(prim.GetPath()) == 0) {
             // Use ComputeExtentFromPlugins (always computes from schema
             // parameters: radius, height, axis, etc.) rather than BBoxCache
             // which trusts the authored `extent` attribute that may be stale
@@ -8604,8 +8683,7 @@ void define_session_prim(StageHandle& handle, rust::Str path, rust::Str type_nam
     }
 }
 
-void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str asset_text, rust::Str target_text, rust::Slice<const double> matrix, rust::Str context_text, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources) {
-    handle.impl_->require_local_path(to_std(path_text));
+void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str asset_text, rust::Str target_text, rust::Slice<const double> matrix, rust::Str context_text, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources, bool as_payload) {
     handle.impl_->access([&] {
         const SdfPath path(to_std(path_text));
         const SdfPath target(to_std(target_text));
@@ -8661,6 +8739,7 @@ void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str
         if (!session || !session->PermissionToEdit()) throw std::runtime_error("session layer is not writable");
         const auto before = SdfLayer::CreateAnonymous("runtime-spawn-rollback.usda");
         before->TransferContent(session);
+        const auto load_rules_before = stage->GetLoadRules();
         const auto checkpoint = handle.impl_->observer->checkpoint();
         try {
             const UsdEditContext edit_context(stage, session);
@@ -8668,8 +8747,13 @@ void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str
             // them in an outer SdfChangeBlock. The owner projects only after
             // this whole rollback-capable transaction succeeds.
             auto prim = stage->DefinePrim(path);
-            if (!prim || !prim.GetReferences().AddReference(asset, target) || !prim.SetInstanceable(false))
-                throw std::runtime_error("could not compose the runtime reference");
+            if (!prim || !prim.SetInstanceable(false))
+                throw std::runtime_error("could not define the runtime asset prim");
+            const bool composed = as_payload
+                ? prim.GetPayloads().AddPayload(asset, target)
+                : prim.GetReferences().AddReference(asset, target);
+            if (!composed) throw std::runtime_error("could not compose the runtime asset");
+            if (as_payload) stage->Load(path);
             prim = stage->GetPrimAtPath(path);
             const UsdGeomXformable xform(prim);
             const auto op = xform.MakeMatrixXform();
@@ -8686,6 +8770,7 @@ void spawn_session_reference(StageHandle& handle, rust::Str path_text, rust::Str
                     throw std::runtime_error("could not author a spawned attribute connection");
         } catch (...) {
             session->TransferContent(before);
+            if (as_payload) stage->SetLoadRules(load_rules_before);
             handle.impl_->observer->rollback_to(checkpoint);
             throw;
         }
@@ -9397,7 +9482,16 @@ void reconcile_root_prim(StageHandle& handle, rust::Str path_text, rust::Str typ
     with_stage_lifecycle_lock<std::unique_lock<std::shared_mutex>>([&] {
         const SdfPath path(to_std(path_text));
         const auto type = to_std(type_text);
-        const auto asset = to_std(asset_text);
+        auto asset = to_std(asset_text);
+        SdfPath asset_prim;
+        const auto target_start = asset.find('<');
+        if (target_start != std::string::npos) {
+            if (asset.back() != '>') throw std::runtime_error("invalid reference prim target");
+            asset_prim = SdfPath(asset.substr(target_start + 1, asset.size() - target_start - 2));
+            if (!asset_prim.IsAbsolutePath() || !asset_prim.IsPrimPath())
+                throw std::runtime_error("reference target must be an absolute prim path");
+            asset.resize(target_start);
+        }
         const auto stage = handle.impl_->stage;
         const auto root = stage->GetRootLayer();
         if (!path.IsAbsolutePath() || !path.IsPrimPath() || path.IsAbsoluteRootPath())
@@ -9407,7 +9501,7 @@ void reconcile_root_prim(StageHandle& handle, rust::Str path_text, rust::Str typ
         if (type.empty() && asset.empty()) throw std::runtime_error("reference asset must not be empty");
         if (!asset.empty()) {
             const auto layer = SdfLayer::FindOrOpenRelativeToLayer(root, asset);
-            if (!layer || layer->GetDefaultPrim().IsEmpty())
+            if (!layer || (asset_prim.IsEmpty() && layer->GetDefaultPrim().IsEmpty()))
                 throw std::runtime_error("reference asset is unavailable or has no defaultPrim");
         }
         {
@@ -9421,8 +9515,8 @@ void reconcile_root_prim(StageHandle& handle, rust::Str path_text, rust::Str typ
             spec->GetReferenceList().ClearEditsAndMakeExplicit();
             spec->GetPayloadList().ClearEditsAndMakeExplicit();
             if (!asset.empty()) {
-                if (payload) spec->GetPayloadList().GetExplicitItems().push_back(SdfPayload(asset));
-                else spec->GetReferenceList().GetExplicitItems().push_back(SdfReference(asset));
+                if (payload) spec->GetPayloadList().GetExplicitItems().push_back(SdfPayload(asset, asset_prim));
+                else spec->GetReferenceList().GetExplicitItems().push_back(SdfReference(asset, asset_prim));
             }
             // Absence of placement means the original composed transform. Remove
             // prior local placement opinions, including dormant matrix ops.
@@ -9439,6 +9533,73 @@ void reconcile_root_prim(StageHandle& handle, rust::Str path_text, rust::Str typ
             if (!stage->GetCompositionErrors().empty())
                 throw std::runtime_error("reference composition failed");
         }
+    });
+}
+
+void validate_embedded_asset(const StageHandle& handle, rust::Str root) {
+    handle.impl_->access([&] {
+        const auto stage = handle.impl_->stage;
+        const auto path = to_std(root);
+        validate_embedded_data(path.empty() ? stage->GetDefaultPrim() : stage->GetPrimAtPath(SdfPath(path)));
+    });
+}
+
+rust::Vec<SyncApiSchemaOperationRaw> read_api_schema_operations(const StageHandle& handle, rust::Str path_text) {
+    return handle.impl_->access([&] {
+        rust::Vec<SyncApiSchemaOperationRaw> result;
+        const auto spec = handle.impl_->stage->GetRootLayer()->GetPrimAtPath(SdfPath(to_std(path_text)));
+        if (!spec || !spec->HasInfo(TfToken("apiSchemas"))) return result;
+        const auto value = spec->GetInfo(TfToken("apiSchemas"));
+        if (!value.IsHolding<SdfTokenListOp>()) throw std::runtime_error("invalid apiSchemas list op");
+        const auto& list = value.UncheckedGet<SdfTokenListOp>();
+        auto append = [&](uint32_t kind, const std::vector<TfToken>& tokens) {
+            if (tokens.empty() && kind != 1) return;
+            SyncApiSchemaOperationRaw op;
+            op.kind = kind;
+            for (const auto& token : tokens) op.schemas.push_back(rust::String(token.GetString()));
+            result.push_back(std::move(op));
+        };
+        if (list.IsExplicit()) append(1, list.GetExplicitItems());
+        else {
+            append(2, list.GetAddedItems()); append(3, list.GetPrependedItems());
+            append(4, list.GetAppendedItems()); append(5, list.GetDeletedItems()); append(6, list.GetOrderedItems());
+        }
+        return result;
+    });
+}
+
+void apply_sync_api_schemas(StageHandle& handle, rust::Str path_text,
+                           rust::Slice<const SyncApiSchemaOperationRaw> operations, bool replace) {
+    handle.impl_->require_local_path(to_std(path_text));
+    handle.impl_->access([&] {
+        const auto stage = handle.impl_->stage;
+        const SdfPath path(to_std(path_text));
+        if (!stage->GetPrimAtPath(path)) throw std::runtime_error("API-schema target is missing");
+        const auto root = stage->GetRootLayer();
+        const auto existing = root->GetPrimAtPath(path);
+        SdfTokenListOp list;
+        if (!replace && existing && existing->HasInfo(TfToken("apiSchemas"))) {
+            const auto value = existing->GetInfo(TfToken("apiSchemas"));
+            if (!value.IsHolding<SdfTokenListOp>()) throw std::runtime_error("invalid apiSchemas list op");
+            list = value.UncheckedGet<SdfTokenListOp>();
+        }
+        for (const auto& operation : operations) {
+            std::vector<TfToken> tokens;
+            for (const auto& schema : operation.schemas) tokens.emplace_back(to_std(schema));
+            if (operation.kind != 1 && list.IsExplicit()) list = SdfTokenListOp();
+            switch (operation.kind) {
+                case 1: list = SdfTokenListOp(); list.SetExplicitItems(tokens); break;
+                case 2: list.SetAddedItems(tokens); break;
+                case 3: list.SetPrependedItems(tokens); break;
+                case 4: list.SetAppendedItems(tokens); break;
+                case 5: list.SetDeletedItems(tokens); break;
+                case 6: list.SetOrderedItems(tokens); break;
+                default: throw std::runtime_error("invalid API-schema list operation");
+            }
+        }
+        const auto spec = SdfCreatePrimInLayer(root, path);
+        if (!spec) throw std::runtime_error("could not author API schemas");
+        spec->SetInfo(TfToken("apiSchemas"), VtValue(list));
     });
 }
 

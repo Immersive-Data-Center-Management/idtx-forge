@@ -12,6 +12,7 @@
 
 pub mod bootstrap;
 pub mod config;
+pub mod keyboard;
 pub mod present;
 #[cfg(idtx_xr)]
 pub mod xr_host;

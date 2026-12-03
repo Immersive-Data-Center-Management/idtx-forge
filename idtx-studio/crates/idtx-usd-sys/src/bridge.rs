@@ -25,6 +25,11 @@ pub mod ffi {
         has_value: bool,
     }
     #[derive(Debug, Clone)]
+    struct SyncApiSchemaOperationRaw {
+        kind: u32,
+        schemas: Vec<String>,
+    }
+    #[derive(Debug, Clone)]
     struct RootAttributeSnapshotRaw {
         prim_path: String,
         name: String,
@@ -1300,7 +1305,7 @@ pub mod ffi {
         fn spawn_session_reference(
             stage: Pin<&mut StageHandle>, path: &str, asset: &str, target: &str,
             matrix: &[f64], context: &str, children: &[String],
-            properties: &[String], sources: &[String],
+            properties: &[String], sources: &[String], as_payload: bool,
         ) -> Result<()>;
         #[cfg(feature = "authoring")]
         fn test_stage_access_stress(stage: Pin<&mut StageHandle>, peer: Pin<&mut StageHandle>, iterations: u32) -> Result<()>;
@@ -1343,6 +1348,13 @@ pub mod ffi {
             path: &str,
             attributes: &[SyncAttributeRaw],
         ) -> Result<()>;
+        #[cfg(feature = "authoring")]
+        fn read_api_schema_operations(stage: &StageHandle, path: &str) -> Result<Vec<SyncApiSchemaOperationRaw>>;
+        #[cfg(feature = "authoring")]
+        fn validate_embedded_asset(stage: &StageHandle, root: &str) -> Result<()>;
+        #[cfg(feature = "authoring")]
+        fn apply_sync_api_schemas(stage: Pin<&mut StageHandle>, path: &str,
+            operations: &[SyncApiSchemaOperationRaw], replace: bool) -> Result<()>;
         #[cfg(feature = "authoring")]
         fn replace_root_property_text(
             stage: Pin<&mut StageHandle>,

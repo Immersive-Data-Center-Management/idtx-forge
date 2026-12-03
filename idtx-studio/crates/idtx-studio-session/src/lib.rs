@@ -1711,6 +1711,23 @@ impl StudioSession {
         }
     }
 
+    /// Animation changes bounds without a USD value notice. Refit only sampled
+    /// prims and the meshes driven by sampled skeletons, including rigid children
+    /// moved by clip placement. Multiple clip samples share one union/refit.
+    #[cfg(feature = "collision-bvh")]
+    fn refit_animation_collision_bvh(&mut self, scope: &std::collections::HashSet<idtx_usd::PrimId>) {
+        if scope.is_empty() { return; }
+        let world = self.hydrator.world_mut();
+        let entities: Vec<_> = world.iter_entities()
+            .filter(|e| e.get::<PrimNode>().is_some_and(|n| scope.contains(&n.prim))
+                || e.get::<idtx_scene::SkinBindingComp>().is_some_and(|skin| scope.contains(&skin.record.skeleton)))
+            .map(|e| e.id()).collect();
+        if let Some(mut bvh) = world.remove_resource::<idtx_scene::CollisionBvh>() {
+            bvh.refit(world, &entities);
+            world.insert_resource(bvh);
+        }
+    }
+
     // ── Accessors ─────────────────────────────────────────────────────────────
 
     pub fn id(&self) -> SessionId {
@@ -5723,6 +5740,9 @@ impl StudioSession {
     ///   Mesh reached — but never recursing *past* a gprim (a gprim with a gprim
     ///   ancestor inside the subtree is skipped).
     ///
+    /// Skinned meshes contribute their currently deformed points, including the
+    /// skeleton world and geom-bind transforms (not their authored rest points).
+    /// The generated hull is a static bake of this pose in collider-local space.
     /// Non-Mesh gprims contribute no points but still prune their descendants.
     /// Returns an empty cloud when `path` is unknown or carries no mesh geometry.
     #[cfg(feature = "authoring")]
@@ -5745,17 +5765,10 @@ impl StudioSession {
         // non-Mesh gprims carry no `MeshComp` and so contribute nothing.
         let mut out = Vec::new();
         for entity in leaf_gprim_entities(&self.hydrator, path) {
-            let Some(mesh) = world.get::<idtx_scene::MeshComp>(entity) else {
-                continue;
-            };
-            let mesh_world = world
-                .get::<idtx_scene::WorldTransform>(entity)
-                .map_or(Mat4::IDENTITY, |w| w.matrix);
-            let m = to_local * mesh_world;
             out.extend(
-                mesh.points
+                idtx_scene::mesh_world_points(world, entity)
                     .iter()
-                    .map(|p| m.transform_point3(Vec3::from(*p)).to_array()),
+                    .map(|p| to_local.transform_point3(Vec3::from(*p)).to_array()),
             );
         }
         out
@@ -7184,6 +7197,14 @@ impl StudioSession {
             // the wire TRS directly (no Euler round-trip through a rebuilt
             // matrix); general matrices are authored directly without decomposition.
             let (translation, rotation_xyz_degrees, scale) = match edit.kind.clone() {
+                idtx_collab::client::RemoteEditKind::SetApiSchemas { operations, replace } => {
+                    let operations = operations.into_iter().map(|op|
+                        u32::try_from(op.r#type).map(|kind| (kind, op.schemas)))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| SessionError::Collaboration(error.to_string()))?;
+                    self.service.apply_sync_api_schemas(&prim_path, &operations, replace)?;
+                    return Ok(());
+                }
                 idtx_collab::client::RemoteEditKind::SetAttributes { attributes } => {
                     if self.defer_missing_snapshot_attributes(&prim_path, edit.server_seq, &attributes)? { return Ok(()); }
                     self.apply_remote_attributes(&prim_path, edit.server_seq, &attributes)?;
@@ -7262,12 +7283,16 @@ impl StudioSession {
                     width,
                     length,
                     world,
+                    attributes,
                 } => {
                     Self::remote_create_local_matrix(world.as_ref())?;
                     create_delta = Some(self.service.reconcile_root_prim(&prim_path, &type_name, "", false)?);
                     self.author_remote_create_attributes(
                         &prim_path, size, height, radius, axis.as_deref(), width, length,
                     )?;
+                    if !attributes.is_empty() {
+                        self.apply_remote_attributes(&prim_path, edit.server_seq, &attributes)?;
+                    }
                     self.remember_remote_create_attributes(&prim_path)?;
                     self.apply_remote_create_transform(&prim_path, world)?;
                     self.remember_remote_transform(&prim_path)?;
@@ -7281,9 +7306,14 @@ impl StudioSession {
                     as_payload,
                     reference_path,
                     world,
+                    attributes,
                 } => {
                     Self::remote_create_local_matrix(world.as_ref())?;
                     create_delta = Some(self.service.reconcile_root_prim(&prim_path, "", &reference_path, as_payload)?);
+                    if !attributes.is_empty() {
+                        self.apply_remote_attributes(&prim_path, edit.server_seq, &attributes)?;
+                        self.remember_remote_create_attributes(&prim_path)?;
+                    }
                     self.apply_remote_create_transform(&prim_path, world)?;
                     // Typeless/Scope assets may have no transform at all.
                     if self.service.prim_at_path(&prim_path).is_some_and(|prim|
@@ -7878,6 +7908,8 @@ impl StudioSession {
             let mut projection = self.service.sample_viewport_roots(tc, &roots)?;
             projection.exclude_prims(&clip_owned);
             self.hydrator.apply_animation_projection(&projection)?;
+            #[cfg(feature = "collision-bvh")]
+            self.refit_animation_collision_bvh(&animation_playback::collision_prims(&projection).collect());
             self.snapshot_dirty = true;
             self.snapshot_transform_patches = None;
         } else if !skel_pose_ids.is_empty() {
@@ -7891,6 +7923,8 @@ impl StudioSession {
             let mut projection = self.service.sample_skeleton_poses(tc, &skel_pose_ids)?;
             projection.exclude_prims(&clip_owned);
             self.hydrator.apply_skeleton_poses(&projection)?;
+            #[cfg(feature = "collision-bvh")]
+            self.refit_animation_collision_bvh(&animation_playback::collision_prims(&projection).collect());
             if self.last_snapshot.is_some() {
                 self.snapshot_skeleton_dirty = true;
                 if let Some(patches) = xform_patches { self.merge_transform_patches(patches); }
@@ -9511,7 +9545,8 @@ impl StudioSession {
             };
             let child = match &edit.op {
                 SessionEditOp::DefinePrim { name, .. } | SessionEditOp::SpawnReference { name, .. }
-                | SessionEditOp::AttachHud { name, .. } | SessionEditOp::SetWidgetValue { name, .. } => Some(name.as_str()),
+                | SessionEditOp::AttachHud { name, .. } | SessionEditOp::SetWidgetValue { name, .. }
+                | SessionEditOp::SetWidgetImage { name, .. } => Some(name.as_str()),
                 _ => None,
             };
             if self.hydrator.world().get_resource::<idtx_behavior::domains::ProtectedDomains>()
@@ -9601,14 +9636,32 @@ impl StudioSession {
                         Ok(())
                     } else {
                         let child = format!("{}/{}", path.trim_end_matches('/'), name);
+                        let property = if self.hydrator.entity_for_path(&child)
+                            .and_then(|entity| self.hydrator.world().get::<PrimNode>(entity))
+                            .is_some_and(|node| node.type_name == "IdtxWidgetButton") {
+                            "idtx:widget:label"
+                        } else { idtx_usd_extension::ATTR_WIDGET_VALUE };
                         self.service
                             .author_session_property(
                                 &child,
-                                idtx_usd_extension::ATTR_WIDGET_VALUE,
+                                property,
                                 &idtx_usd::PropertyValue::String(value.clone()),
                             )
                             .map_err(SessionError::from)
                     }
+                }
+                SessionEditOp::SetWidgetImage { name, image } => {
+                    let child = format!("{}/{}", path.trim_end_matches('/'), name);
+                    // This API only updates existing image elements. It cannot
+                    // invent structure or assign an asset to an arbitrary prim.
+                    let image_element = self.hydrator.entity_for_path(&child)
+                        .and_then(|entity| self.hydrator.world().get::<PrimNode>(entity))
+                        .is_some_and(|node| node.type_name == idtx_usd_extension::WIDGET_IMAGE_SCHEMA);
+                    if !image_element { continue; }
+                    self.service.author_session_property(
+                        &child, idtx_usd_extension::ATTR_WIDGET_IMAGE,
+                        &idtx_usd::PropertyValue::Asset(image.clone()),
+                    ).map_err(SessionError::from)
                 }
             };
             match result {

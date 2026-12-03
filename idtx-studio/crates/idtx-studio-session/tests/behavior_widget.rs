@@ -119,3 +119,66 @@ fn guest_set_widget_value_authors_into_the_session_layer() {
         "re-authoring replaces the session-layer opinion"
     );
 }
+
+#[test]
+#[ignore = "requires OpenUSD link + headless GPU"]
+fn guest_widget_image_updates_the_live_panel_without_dirtying_source() {
+    use idtx_scene::{PrimNode, WidgetElementKind, WidgetPanelComp};
+    idtx_usd_extension::install().unwrap();
+    let scratch = support::scratch_dir("behavior-widget-image");
+    let image_path = scratch.path().join("thumbnail.png");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([220, 30, 20, 255])).save(&image_path).unwrap();
+    let image_path = image_path.to_string_lossy().replace('\\', "/");
+    let encoded: String = image_path.bytes().map(|byte| format!("\\{byte:02x}")).collect();
+    let wasm = wat::parse_str(format!(r#"(module
+        (import "idtx" "idtx_session_set_widget_image" (func $image (param i64 i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "Image")
+        (data (i32.const 16) "{encoded}")
+        (data (i32.const 8192) "../Shared/Image")
+        (func (export "_idtx_abi_version") (result i32) i32.const 3)
+        (func (export "_idtx_on_start")
+            (if (i32.ne (call $image (i64.const 0) (i32.const 8192) (i32.const 15) (i32.const 16) (i32.const {length})) (i32.const 6)) (then unreachable))
+            (if (call $image (i64.const 0) (i32.const 0) (i32.const 5) (i32.const 16) (i32.const {length})) (then unreachable))))"#,
+        length = image_path.len())).unwrap();
+    assert!(!idtx_behavior::verify_link(&wasm, idtx_behavior::Capabilities::default()).unwrap().links);
+    assert!(idtx_behavior::verify_link(&wasm, idtx_behavior::Capabilities::from_tokens(["stage_edit"])).unwrap().links);
+    std::fs::write(scratch.path().join("image.wasm"), wasm).unwrap();
+    let stage = scratch.path().join("image.usda");
+    std::fs::write(&stage, r#"#usda 1.0
+(defaultPrim = "Panel"
+ metersPerUnit = 1
+ upAxis = "Y")
+def IdtxWidgetPanel "Panel" (prepend apiSchemas = ["IdtxBehaviorAPI"])
+{
+    float2 idtx:widget:size = (1, 1)
+    int2 idtx:widget:resolution = (32, 32)
+    token idtx:behavior:kind = "runtime"
+    string idtx:behavior:name = "widget-image-test"
+    string idtx:behavior:uuid = "widget-image-test"
+    string idtx:behavior:version = "1"
+    asset idtx:behavior:module = @image.wasm@
+    uniform token[] idtx:behavior:capabilities = ["stage_edit"]
+    def IdtxWidgetImage "Image"
+    {
+        asset idtx:widget:image = @@
+    }
+}
+"#).unwrap();
+    let original = std::fs::read_to_string(&stage).unwrap();
+    let (device, queue) = headless_device();
+    let mut session = StudioSession::open_with_gpu(&stage, device, queue, [32,32],
+        TextureDecodeConfig::FULL_RESOLUTION, RenderWorldUnitScale::METRE).unwrap();
+    let root = session.root_layer_snapshot().unwrap();
+    assert_eq!(session.attach_authored_behaviors(|_| None), 1);
+    session.set_play_state(idtx_behavior::PlayState::Playing);
+    for _ in 0..3 { session.tick_behaviors(0.01); }
+    let panel = session.world().iter_entities().find_map(|entity| {
+        (entity.get::<PrimNode>()?.path == "/Panel").then(|| entity.get::<WidgetPanelComp>()).flatten()
+    }).unwrap();
+    let image = panel.elements.iter().find(|element| element.kind == WidgetElementKind::Image).unwrap();
+    assert_eq!(image.image_path.as_deref(), Some(image_path.as_str()));
+    session.render_one_frame(false);
+    assert_eq!(session.root_layer_snapshot().unwrap(), root);
+    assert_eq!(std::fs::read_to_string(stage).unwrap(), original);
+}

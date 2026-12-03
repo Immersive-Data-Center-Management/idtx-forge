@@ -87,6 +87,16 @@ impl StageService {
         context: &str,
         connections: &[SessionAttributeConnection],
     ) -> Result<(), StageError> {
+        self.spawn_session_asset(path, asset, target, matrix, context, connections, false)
+    }
+
+    /// Transactionally author either a reference or a loaded payload. The asset
+    /// is already resolved by the registry owner, never an arbitrary guest path.
+    #[cfg(feature = "authoring")]
+    pub fn spawn_session_asset(
+        &mut self, path: &str, asset: &str, target: &str, matrix: [f64; 16],
+        context: &str, connections: &[SessionAttributeConnection], as_payload: bool,
+    ) -> Result<(), StageError> {
         let children: Vec<_> = connections.iter().map(|c| c.child.clone()).collect();
         let properties: Vec<_> = connections.iter().map(|c| c.property.clone()).collect();
         let sources: Vec<_> = connections.iter().map(|c| c.source.clone()).collect();
@@ -100,6 +110,7 @@ impl StageService {
             &children,
             &properties,
             &sources,
+            as_payload,
         )?;
         Ok(())
     }

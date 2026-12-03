@@ -29,25 +29,6 @@ use crate::present::Presenter;
 /// comparably on a mouse wheel and a trackpad.
 const PIXELS_PER_SCROLL_LINE: f32 = 16.0;
 
-/// Map a physical key to the input-map source string it feeds
-/// (`Device/Control` grammar, e.g. `KeyCode::KeyW` → `"Key/W"`).
-///
-/// Physical (layout-independent) codes are used so WASD stays under the same
-/// keys on non-QWERTY layouts. Only the keys the desktop player bindings need
-/// are mapped; everything else returns `None` (no source fed). Kept as a free
-/// function so the mapping is unit-testable without a window.
-fn keycode_to_source(code: KeyCode) -> Option<&'static str> {
-    Some(match code {
-        KeyCode::KeyW => "Key/W",
-        KeyCode::KeyA => "Key/A",
-        KeyCode::KeyS => "Key/S",
-        KeyCode::KeyD => "Key/D",
-        KeyCode::Space => "Key/Space",
-        KeyCode::ShiftLeft | KeyCode::ShiftRight => "Key/Shift",
-        _ => return None,
-    })
-}
-
 /// Map a mouse button to the input-map source string it feeds
 /// (`Mouse/<Button>` grammar, e.g. `MouseButton::Left` → `"Mouse/Left"`).
 ///
@@ -928,22 +909,22 @@ impl ApplicationHandler for RuntimePlayer {
                     return;
                 }
 
-                // Feed WASD / bound keys to the session as physical input
-                // sources (`Key/W`, …). Held sources persist across frames
+                // Feed physical sources (`Key/W`, …) through the same adapter
+                // used by headless input regressions. The input map owns bindings.
+                // Held sources persist across frames
                 // until released; the router derives Pressed/Held/Released
                 // edges. Behaviors only apply them while Playing.
-                if let PhysicalKey::Code(code) = key_event.physical_key
-                    && let Some(source) = keycode_to_source(code)
-                        && let Some(live) = self.live.as_mut() {
-                            match key_event.state {
-                                ElementState::Pressed => live.sessions.active_session_mut().press_input(source),
-                                ElementState::Released => live.sessions.active_session_mut().release_input(source),
-                            }
-                        }
+                if let Some(live) = self.live.as_mut() {
+                    crate::keyboard::forward_input(
+                        live.sessions.active_session_mut(), key_event.physical_key, key_event.state,
+                    );
+                }
 
-                // Press H to cycle hand-visualisation mode.
+                // In XR, press H to cycle hand-visualisation mode. Desktop H
+                // belongs to the experience (e.g. object rotation), not this UI.
                 // Auto → ControllerOnly → HandSkeletonOnly → Auto
-                if key_event.state == ElementState::Pressed {
+                if self.cfg.mode == crate::config::RunMode::Xr
+                    && key_event.state == ElementState::Pressed && !key_event.repeat {
                     use winit::keyboard::Key;
                     if (key_event.logical_key == Key::Character("h".into())
                         || key_event.logical_key == Key::Character("H".into()))
@@ -1102,6 +1083,7 @@ impl ApplicationHandler for RuntimePlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyboard::keycode_to_source;
 
     #[test]
     fn wasd_maps_to_key_sources() {
@@ -1129,9 +1111,13 @@ mod tests {
     }
 
     #[test]
-    fn unbound_keys_feed_nothing() {
-        assert_eq!(keycode_to_source(KeyCode::KeyQ), None);
-        assert_eq!(keycode_to_source(KeyCode::Enter), None);
+    fn action_keys_are_not_limited_to_the_default_movement_bindings() {
+        for (code, source) in [(KeyCode::KeyM, "Key/M"), (KeyCode::KeyF, "Key/F"),
+            (KeyCode::KeyH, "Key/H"), (KeyCode::KeyT, "Key/T"), (KeyCode::KeyG, "Key/G"),
+            (KeyCode::KeyQ, "Key/Q"), (KeyCode::KeyE, "Key/E"), (KeyCode::Tab, "Key/Tab")] {
+            assert_eq!(keycode_to_source(code), Some(source));
+        }
+        assert_eq!(keycode_to_source(KeyCode::Fn), None);
     }
 
     #[test]

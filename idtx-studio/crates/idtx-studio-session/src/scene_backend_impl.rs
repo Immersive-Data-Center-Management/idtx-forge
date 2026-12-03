@@ -226,6 +226,9 @@ impl SceneBackend for StudioSceneBackend {
     fn playback_status(&self, world: &World, entity: EcsEntity, clip: &str) -> Option<Vec<u8>> {
         crate::animation_playback::status_json(world, entity, clip)
     }
+    fn shared_asset_playback(&self, world: &World, entity: EcsEntity, clip: &str) -> bool {
+        crate::animation_playback::shared_asset_playback(world, entity, clip)
+    }
     fn input_player(&self, world: &World, entity: EcsEntity) -> Option<EcsEntity> {
         idtx_scene::nearest_authored_player_root(world, entity).map(|(e, _)| e)
     }

@@ -9,6 +9,7 @@ namespace idtx {
 
 struct AuthoredDataRaw;
 struct SyncAttributeRaw;
+struct SyncApiSchemaOperationRaw;
 struct RootAttributeSnapshotRaw;
 struct RootAttributeMetadataDeltaRaw;
 struct StageMetadataRaw;
@@ -220,6 +221,9 @@ private:
     friend rust::Vec<RootAttributeSnapshotRaw> root_attribute_snapshots(const StageHandle& stage, bool transforms_only);
     friend void apply_sync_attributes(
         StageHandle& stage, rust::Str path, rust::Slice<const SyncAttributeRaw> attributes);
+    friend rust::Vec<SyncApiSchemaOperationRaw> read_api_schema_operations(const StageHandle&, rust::Str);
+    friend void validate_embedded_asset(const StageHandle&, rust::Str);
+    friend void apply_sync_api_schemas(StageHandle&, rust::Str, rust::Slice<const SyncApiSchemaOperationRaw>, bool);
     friend void replace_root_property_text(
         StageHandle& stage, rust::Str path, rust::Str property, rust::Str source);
     friend void apply_structural_edit(
@@ -283,7 +287,7 @@ private:
     friend AuthoredDataRaw authored_custom_data_json(const StageHandle& stage, rust::Str path, rust::Str key, std::uint32_t max_bytes);
     friend AuthoredDataRaw authored_string(const StageHandle& stage, rust::Str path, rust::Str property, std::uint32_t max_bytes);
 #ifdef IDTX_AUTHORING
-    friend void spawn_session_reference(StageHandle& stage, rust::Str path, rust::Str asset, rust::Str target, rust::Slice<const double> matrix, rust::Str context, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources);
+    friend void spawn_session_reference(StageHandle& stage, rust::Str path, rust::Str asset, rust::Str target, rust::Slice<const double> matrix, rust::Str context, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources, bool as_payload);
 #endif
     friend void observer_rollback_to(StageHandle& stage, std::uint64_t checkpoint);
 #ifdef IDTX_OPENEXEC
@@ -437,6 +441,9 @@ SyncAttributeRaw read_sync_attribute(
 rust::Vec<RootAttributeSnapshotRaw> root_attribute_snapshots(const StageHandle& stage, bool transforms_only);
 void apply_sync_attributes(
     StageHandle& stage, rust::Str path, rust::Slice<const SyncAttributeRaw> attributes);
+rust::Vec<SyncApiSchemaOperationRaw> read_api_schema_operations(const StageHandle&, rust::Str);
+void validate_embedded_asset(const StageHandle&, rust::Str);
+void apply_sync_api_schemas(StageHandle&, rust::Str, rust::Slice<const SyncApiSchemaOperationRaw>, bool);
 void replace_root_property_text(
     StageHandle& stage, rust::Str path, rust::Str property, rust::Str source);
 void apply_structural_edit(
@@ -493,7 +500,7 @@ std::uint64_t observer_checkpoint(const StageHandle& stage);
 AuthoredDataRaw authored_custom_data_json(const StageHandle& stage, rust::Str path, rust::Str key, std::uint32_t max_bytes);
 AuthoredDataRaw authored_string(const StageHandle& stage, rust::Str path, rust::Str property, std::uint32_t max_bytes);
 #ifdef IDTX_AUTHORING
-void spawn_session_reference(StageHandle& stage, rust::Str path, rust::Str asset, rust::Str target, rust::Slice<const double> matrix, rust::Str context, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources);
+void spawn_session_reference(StageHandle& stage, rust::Str path, rust::Str asset, rust::Str target, rust::Slice<const double> matrix, rust::Str context, rust::Slice<const rust::String> children, rust::Slice<const rust::String> properties, rust::Slice<const rust::String> sources, bool as_payload);
 #endif
 void observer_rollback_to(StageHandle& stage, std::uint64_t checkpoint);
 #ifdef IDTX_OPENEXEC

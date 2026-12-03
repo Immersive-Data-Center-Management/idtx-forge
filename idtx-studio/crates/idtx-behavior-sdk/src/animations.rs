@@ -25,6 +25,10 @@ use crate::abi::{Entity as WireEntity, PlaybackCommandKind};
 use crate::entity::Entity;
 use crate::result::{Result, check};
 
+/// Reserved host-generated timeline for a collision-body Xform's direct asset
+/// children. It samples authored animation without changing the placement prim.
+pub const ASSET_TIMELINE: &str = "__idtx_asset_timeline";
+
 /// Playback-transport surface. Obtain one from [`crate::ctx::Ctx::animations`].
 /// Cheap to copy — holds no state.
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +61,15 @@ impl Animations {
             target: entity.wire(),
             label,
         }
+    }
+
+    /// Instance-local playback of an asset's composed timeline, discovered from
+    /// its time samples. Static assets return NotFound from status. For shared
+    /// assets the host permits presentation-only sampling of payload descendants;
+    /// it never authors transforms into the remote stage or moves the owner.
+    #[must_use]
+    pub fn asset_on(&self, entity: Entity) -> Clip<'static> {
+        self.clip_on(entity, ASSET_TIMELINE)
     }
 }
 

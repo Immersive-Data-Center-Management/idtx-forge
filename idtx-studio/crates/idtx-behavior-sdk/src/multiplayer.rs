@@ -112,6 +112,15 @@ pub(crate) enum Request<'a> {
         target: u64,
         transform: [f32; 16],
     },
+    ScenePayload {
+        parent: u64,
+        asset: &'a str,
+        transform: [f32; 16],
+    },
+    SceneApplyApi {
+        target: u64,
+        schema: &'a str,
+    },
     SceneActive {
         target: u64,
         active: bool,

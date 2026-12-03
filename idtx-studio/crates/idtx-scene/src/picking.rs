@@ -257,11 +257,12 @@ fn pick_prim_impl(
                     candidate_passes(*vis, *node, *col, filter)
                 })
                 .filter_map(|(entity, bounds, _, _, _)| {
+                    let (minimum, maximum) = picking_bounds(world, entity, bounds);
                     let t = ray_aabb(
                         ray_origin,
                         ray_dir,
-                        bounds.minimum.into(),
-                        bounds.maximum.into(),
+                        minimum,
+                        maximum,
                     )?;
                     if filter.max_distance > 0.0 && t > filter.max_distance {
                         return None;
@@ -312,8 +313,18 @@ fn pick_prim_impl(
     // Phase 2: narrow-phase per candidate.
     let mut best: Option<RayHit> = None;
     for (entity, t_aabb) in candidates {
+        // The BVH conservatively contains both render and collision surfaces.
+        // Viewport AABB fallbacks must still use only the render extent.
+        let t_aabb = if use_hull { t_aabb } else {
+            let Some(bounds) = world.get::<BoundsComp>(entity) else { continue };
+            let Some(t) = ray_aabb(ray_origin, ray_dir, bounds.minimum.into(), bounds.maximum.into()) else { continue };
+            t
+        };
         if best.as_ref().is_some_and(|b| t_aabb >= b.t) {
-            break; // All remaining have a farther AABB entry — done.
+            // Only collision casts are sorted by these exact bounds; viewport
+            // bounds can have a later entry than the conservative BVH extent.
+            if use_hull { break; }
+            continue;
         }
         let t = narrow_phase_inner(world, entity, ray_origin, ray_dir, t_aabb, use_hull);
         if let Some(t) = t {
@@ -330,6 +341,51 @@ fn pick_prim_impl(
 }
 
 // ── Narrow phase ──────────────────────────────────────────────────────────────
+
+/// Conservative world-space bounds shared by the linear picker and its BVH.
+/// Render extents do not necessarily contain a baked hull (especially an old
+/// rest-pose hull on a skinned mesh) or an analytic approximation. Never cull
+/// those collision surfaces using only the render AABB. Keep BoundsComp intact:
+/// its local extents also size bounds-derived analytic shapes.
+#[cfg_attr(not(feature = "usd-extension"), allow(unused_mut))]
+pub(crate) fn picking_bounds(world: &World, entity: Entity, bounds: &BoundsComp) -> (Vec3, Vec3) {
+    let mut minimum = Vec3::from(bounds.minimum);
+    let mut maximum = Vec3::from(bounds.maximum);
+    #[cfg(feature = "usd-extension")]
+    if let Some(col) = world.get::<CollisionComp>(entity).filter(|c| c.enabled) {
+        let xf = world.get::<WorldTransform>(entity).map_or(Mat4::IDENTITY, |w| w.matrix);
+        if matches!(col.shape, CollisionShape::Hull | CollisionShape::Mesh) {
+            for point in &col.hull_points {
+                let p = xf.transform_point3((*point).into());
+                minimum = minimum.min(p);
+                maximum = maximum.max(p);
+            }
+        } else if let Some(shape) = resolve_analytic(col.shape, &col.dims,
+            Some(collision_shape_geom(bounds.local_minimum, bounds.local_maximum))) {
+            let (half, axis) = match shape.kind {
+                ResolvedKind::Sphere { radius } => (Vec3::splat(radius), Mat4::IDENTITY),
+                ResolvedKind::Cube { half_extents } => (half_extents, Mat4::IDENTITY),
+                ResolvedKind::Cylinder { radius, half_height, axis }
+                | ResolvedKind::Cone { radius, half_height, axis }
+                | ResolvedKind::Capsule { radius, half_height, axis } => (
+                    Vec3::new(radius, half_height.max(radius), radius), axis_local_y_rotation(axis)),
+            };
+            let shape_xf = xf * Mat4::from_translation(shape.center) * axis;
+            for x in [-half.x, half.x] {
+                for y in [-half.y, half.y] {
+                    for z in [-half.z, half.z] {
+                        let p = shape_xf.transform_point3(Vec3::new(x, y, z));
+                        minimum = minimum.min(p);
+                        maximum = maximum.max(p);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "usd-extension"))]
+    let _ = (world, entity);
+    (minimum, maximum)
+}
 
 /// The query-channel bits a collider answers, derived from its
 /// `idtx:collision:channel` tags. An `All` tag (or no `CollisionComp` at all,
@@ -420,14 +476,7 @@ fn narrow_phase_inner(
     // Mesh: Möller-Trumbore on the polygon soup.
     if let Some(mesh) = world.get::<MeshComp>(entity)
         && !mesh.prototype_only {
-            return ray_polysoup(
-                ray_origin,
-                ray_dir,
-                &mesh.points,
-                &mesh.face_vertex_counts,
-                &mesh.face_vertex_indices,
-                xf,
-            );
+            return ray_mesh(world, entity, mesh, ray_origin, ray_dir, xf);
         }
 
     // Sphere: analytic ray-sphere in local space.
@@ -448,6 +497,15 @@ fn narrow_phase_inner(
     }
 
     Some(t_aabb)
+}
+
+fn ray_mesh(world: &World, entity: Entity, mesh: &MeshComp, origin: Vec3, dir: Vec3, xf: Mat4) -> Option<f32> {
+    if world.get::<crate::SkinBindingComp>(entity).is_some() {
+        ray_polysoup(origin, dir, &crate::skinning::mesh_world_points_cached(world, entity),
+            &mesh.face_vertex_counts, &mesh.face_vertex_indices, Mat4::IDENTITY)
+    } else {
+        ray_polysoup(origin, dir, &mesh.points, &mesh.face_vertex_counts, &mesh.face_vertex_indices, xf)
+    }
 }
 
 /// Narrow-phase against the authored [`CollisionComp`] shape. The analytic
@@ -472,14 +530,7 @@ fn collision_narrow_phase(
         CollisionShape::Mesh => {
             if let Some(mesh) = world.get::<MeshComp>(entity)
                 && !mesh.prototype_only {
-                    return ray_polysoup(
-                        ray_origin,
-                        ray_dir,
-                        &mesh.points,
-                        &mesh.face_vertex_counts,
-                        &mesh.face_vertex_indices,
-                        xf,
-                    );
+                    return ray_mesh(world, entity, mesh, ray_origin, ray_dir, xf);
                 }
             // shape = mesh but the prim is not a Mesh: fall back to any authored
             // hull, else the AABB.
@@ -1522,6 +1573,109 @@ mod tests {
                 .entity,
             e
         );
+    }
+
+    #[test]
+    fn offset_collision_hull_is_not_culled_by_render_bounds() {
+        let mut world = World::new();
+        let (hp, _, _) = quad(4.0, 6.0, -1.0, 1.0);
+        let e = spawn_pickable(&mut world, 1, "/Payload/Wings", "Mesh", true,
+            RenderPurpose::Default, Some(CollisionComp {
+                shape: CollisionShape::Hull,
+                approximation: idtx_usd_extension::Approximation::ConvexHull,
+                hull_points: hp,
+                hull_triangles: vec![0, 1, 2, 0, 2, 3],
+                ..collider(vec![CollisionChannel::All])
+            }));
+        // Composition may rotate/scale/translate a collider away from its mesh
+        // extent. Its authored local hull must still reach the narrow phase.
+        let xf = Mat4::from_scale_rotation_translation(Vec3::new(2.0, 3.0, 1.0),
+            glam::Quat::from_rotation_z(0.4), Vec3::new(10.0, 2.0, 0.0));
+        world.get_mut::<WorldTransform>(e).unwrap().matrix = xf;
+        let (origin, dir) = (xf.transform_point3(Vec3::new(5.0, 0.0, -5.0)), Vec3::Z);
+        let filter = RayFilter { require_collidable: true, ..RayFilter::default() };
+        let hit = pick_prim_filtered(&mut world, origin, dir, &filter).expect("offset hull hit");
+        assert_eq!(hit.entity, e);
+        assert!((hit.t - 5.0).abs() < 1e-4);
+        assert!(pick_prim(&mut world, origin, dir).is_none(), "viewport still picks render geometry");
+        #[cfg(feature = "collision-bvh")]
+        {
+            let bvh = crate::CollisionBvh::build(&mut world);
+            world.insert_resource(bvh);
+            assert_eq!(pick_prim_filtered(&mut world, origin, dir, &filter).unwrap().entity, e);
+            assert!(pick_prim(&mut world, origin, dir).is_none());
+            // A value-only hull edit must update the cached collision extent.
+            for p in &mut world.get_mut::<CollisionComp>(e).unwrap().hull_points { p[0] += 20.0; }
+            let mut bvh = world.remove_resource::<crate::CollisionBvh>().unwrap();
+            bvh.refit(&world, &[e]);
+            world.insert_resource(bvh);
+            let origin = xf.transform_point3(Vec3::new(25.0, 0.0, -5.0));
+            assert_eq!(pick_prim_filtered(&mut world, origin, dir, &filter).unwrap().entity, e);
+        }
+    }
+
+    #[test]
+    fn skinned_mesh_picking_uses_displayed_pose() {
+        use idtx_usd::{SkeletonPoseRecord, SkinBindingRecord, SkinningExecution, SkinningMethod, VertexInfluences};
+        let mut world = World::new();
+        let e = spawn_pickable(&mut world, 1, "/Rig/Mesh", "Mesh", true,
+            RenderPurpose::Default, Some(collider(vec![CollisionChannel::All])));
+        let skeleton = prim_node(2, "/Rig/Skeleton", "Skeleton").prim;
+        world.spawn(crate::SkeletonPoseComp { record: SkeletonPoseRecord {
+            skeleton, animation_source: None,
+            skeleton_world_transform: Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)).to_cols_array(),
+            joint_local_transforms: Vec::new(), joint_world_transforms: Vec::new(),
+            skinning_transforms: vec![Mat4::IDENTITY.to_cols_array(),
+                Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)).to_cols_array()],
+        }});
+        let prim = world.get::<PrimNode>(e).unwrap().prim;
+        world.entity_mut(e).insert(crate::SkinBindingComp { record: SkinBindingRecord {
+            prim,
+            skeleton, method: SkinningMethod::ClassicLinear, execution: SkinningExecution::GpuClassicLinear,
+            geom_bind_transform: Mat4::from_translation(Vec3::new(1.0, 2.0, 0.0)).to_cols_array(),
+            influences: vec![VertexInfluences { joints: [0, 1, 0, 0, 0, 0, 0, 0],
+                weights: [0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }; 4],
+            cpu_skinned_points: Vec::new(), skinned_bounds: None,
+        }});
+        let points = crate::mesh_world_points(&world, e);
+        assert_eq!(points[0], [13.0, 1.0, 0.0], "weighted joints + skeleton world + bind");
+        // This is what OpenUSD publishes as the deformed render bound.
+        let mut bounds = world.get_mut::<BoundsComp>(e).unwrap();
+        bounds.minimum = [13.0, 1.0, -0.01];
+        bounds.maximum = [15.0, 3.0, 0.01];
+        let origin = Vec3::new(14.0, 2.0, -5.0);
+        assert_eq!(pick_prim(&mut world, origin, Vec3::Z).unwrap().entity, e);
+        assert_eq!(pick_prim_filtered(&mut world, origin, Vec3::Z, &RayFilter::default()).unwrap().entity, e);
+
+        // Official CPU fallback points are skeleton-space, not mesh-space, and
+        // must not have geom-bind or the joint palette applied a second time.
+        let mut skin = world.get_mut::<crate::SkinBindingComp>(e).unwrap();
+        skin.record.execution = SkinningExecution::CpuOpenUsd;
+        skin.record.cpu_skinned_points = vec![[3.0, 1.0, 0.0]; 4];
+        assert_eq!(crate::mesh_world_points(&world, e), vec![[13.0, 1.0, 0.0]; 4]);
+        world.get_mut::<crate::SkinBindingComp>(e).unwrap().record.execution = SkinningExecution::RestPose;
+        assert_eq!(crate::mesh_world_points(&world, e)[0], [-1.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn analytic_collision_extent_can_exceed_render_bounds() {
+        let mut world = World::new();
+        let e = spawn_pickable(&mut world, 1, "/Sphere", "Mesh", true,
+            RenderPurpose::Default, Some(CollisionComp {
+                shape: CollisionShape::Sphere,
+                dims: CollisionDims { sphere_radius: Some(2.0), ..CollisionDims::default() },
+                ..collider(vec![CollisionChannel::All])
+            }));
+        let (origin, dir) = ray_at_x(1.5);
+        assert_eq!(pick_prim_filtered(&mut world, origin, dir, &RayFilter::default()).unwrap().entity, e);
+        assert!(pick_prim(&mut world, origin, dir).is_none());
+        #[cfg(feature = "collision-bvh")]
+        {
+            let bvh = crate::CollisionBvh::build(&mut world);
+            world.insert_resource(bvh);
+            assert_eq!(pick_prim_filtered(&mut world, origin, dir, &RayFilter::default()).unwrap().entity, e);
+            assert!(pick_prim(&mut world, origin, dir).is_none());
+        }
     }
 
     #[test]

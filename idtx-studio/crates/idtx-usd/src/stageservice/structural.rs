@@ -8,6 +8,31 @@ use crate::{
 use idtx_usd_sys::bridge::ffi;
 
 impl StageService {
+    /// Check prepared shared data before composing it into a live workspace.
+    /// An empty path selects the source default prim. Authored animation remains
+    /// data; only the native instance timeline may sample shared descendants.
+    #[cfg(feature = "authoring")]
+    pub fn validate_embedded_asset(&self, root: &str) -> Result<(), StageError> {
+        ffi::validate_embedded_asset(self.handle_ref()?, root)?;
+        Ok(())
+    }
+    /// Read root-layer API-schema list-op buckets without flattening composition.
+    #[cfg(feature = "authoring")]
+    pub fn api_schema_operations(&self, path: &str) -> Result<Vec<(u32, Vec<String>)>, StageError> {
+        Ok(ffi::read_api_schema_operations(self.handle_ref()?, path)?.into_iter()
+            .map(|operation| (operation.kind, operation.schemas)).collect())
+    }
+
+    /// Apply Core's ordered API-schema bucket edits to a private replica. Snapshot
+    /// replacement first clears all buckets; explicit-empty remains explicit.
+    #[cfg(feature = "authoring")]
+    pub fn apply_sync_api_schemas(&mut self, path: &str, operations: &[(u32, Vec<String>)], replace: bool) -> Result<(), StageError> {
+        let raw: Vec<_> = operations.iter().map(|(kind, schemas)| ffi::SyncApiSchemaOperationRaw {
+            kind: *kind, schemas: schemas.clone(),
+        }).collect();
+        ffi::apply_sync_api_schemas(self.handle.pin_mut(), path, &raw, replace)?;
+        Ok(())
+    }
     /// Serializes the stage's root layer to USDA text. Errors with [`StageError`]
     /// if the handle is null or serialization fails.
     #[cfg(feature = "authoring")]

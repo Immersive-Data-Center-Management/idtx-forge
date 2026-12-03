@@ -22,6 +22,7 @@ struct RuntimePrototype {
 #[cfg_attr(not(feature = "authoring"), allow(dead_code))]
 struct OwnedSpawn {
     prototype: String,
+    as_payload: bool,
     context: String,
     transform: [f64; 16],
     connections: Vec<idtx_usd::SessionAttributeConnection>,
@@ -167,6 +168,7 @@ impl StudioSession {
         let SessionEditOp::SpawnReference {
             ticket,
             generation,
+            as_payload,
             prototype_id,
             name,
             transform,
@@ -228,6 +230,7 @@ impl StudioSession {
                     .tickets
                     .retain(|ticket| self.behaviors.has_spawn_ticket(*ticket));
                 if existing.prototype == *prototype_id
+                    && existing.as_payload == *as_payload
                     && existing.generation == state.generation
                     && existing.context == *context_json
                     && existing.transform == matrix
@@ -255,18 +258,20 @@ impl StudioSession {
             let asset = prototype.asset.to_str().ok_or_else(|| {
                 SessionError::from(idtx_usd::StageError::NonUtf8Path(prototype.asset.clone()))
             })?;
-            self.service.spawn_session_reference(
+            self.service.spawn_session_asset(
                 &path,
                 asset,
                 &prototype.prim,
                 matrix,
                 context_json,
                 &connections,
+                *as_payload,
             )?;
             state.owned.insert(
                 path,
                 OwnedSpawn {
                     prototype: prototype_id.clone(),
+                    as_payload: *as_payload,
                     generation: state.generation,
                     context: context_json.clone(),
                     transform: matrix,

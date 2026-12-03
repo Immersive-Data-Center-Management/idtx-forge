@@ -63,6 +63,26 @@ impl SceneEdit {
         })
     }
 
+    /// Create a server-resolved payload beneath a ready shared parent. Asset is
+    /// the catalogue's payload/reference path, not a local prototype ID. Ready
+    /// follows the authoritative echo, asset preparation, composition and projection.
+    pub fn spawn_payload(&self, parent: Entity, asset: &str, initial: &Transform) -> Result<Ticket> {
+        if asset.is_empty() || asset.len() > 4096 || asset.chars().any(char::is_control) {
+            return Err(ErrorCode::InvalidArgument.into());
+        }
+        Self::post(&Request::ScenePayload { parent: parent.wire().to_bits(), asset, transform: matrix(initial)? })
+    }
+
+    /// Append a single-apply API schema through the target's authority. Existing
+    /// schema opinions are preserved. Shared completion includes Core's schema
+    /// acknowledgement and the rehydrated local projection.
+    pub fn apply_api(&self, target: Entity, schema: &str) -> Result<Ticket> {
+        if schema.is_empty() || schema.len() > 256 || !schema.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ErrorCode::InvalidArgument.into());
+        }
+        Self::post(&Request::SceneApplyApi { target: target.wire().to_bits(), schema })
+    }
+
     /// Soft-delete/restore supported roots. Shared content is never removed by
     /// requester teardown; Core validates which roots permit active-state edits.
     pub fn set_active(&self, target: Entity, active: bool) -> Result<Ticket> {

@@ -16,6 +16,8 @@ use idtx_behavior_abi::BehaviorKind;
 use idtx_usd::{PackedArcKind, PrimId, StageService, TopologyDelta, ViewportProjection};
 use thiserror::Error;
 
+use crate::skinning::{SkinnedMeshPoints, mesh_world_points_cached};
+
 #[derive(Component)]
 struct AuthoredVisibility;
 #[derive(Component)]
@@ -264,6 +266,8 @@ impl SceneHydrator {
         if doomed.is_empty() {
             return 0;
         }
+        let removed = doomed.iter().filter_map(|&e| self.world.get::<PrimNode>(e).map(|n| n.prim)).collect();
+        self.invalidate_removed_skeleton_points(&removed);
         self.entities.retain(|_, entity| !doomed.contains(entity));
         self.entities_by_path
             .retain(|_, entity| !doomed.contains(entity));
@@ -359,6 +363,7 @@ impl SceneHydrator {
         let mut despawns: u64 = 0;
         let mut spawns: u64 = 0;
 
+        self.invalidate_removed_skeleton_points(&delta.removed);
         // Despawn removed entities.
         for &prim in &delta.removed {
             if let Some(entity) = self.entities.remove(&prim) {
@@ -412,6 +417,7 @@ impl SceneHydrator {
             self.entities_by_path.insert(prim_path.clone(), entity);
 
             let mut emut = self.world.entity_mut(entity);
+            emut.remove::<SkinnedMeshPoints>();
             if record.type_name != "BasisCurves" || !record.state.active || !record.state.loaded {
                 emut.remove::<crate::CurveComp>();
             }
@@ -529,6 +535,10 @@ impl SceneHydrator {
             });
 
             let mut ent = self.world.entity_mut(entity);
+            if ent.contains::<SkinnedMeshPoints>()
+                && ent.get::<WorldTransform>().is_none_or(|xf| xf.matrix != matrix) {
+                ent.insert(SkinnedMeshPoints::default());
+            }
             if let Some(curve) = ent.get::<crate::CurveComp>() {
                 let matrix = rec.world_matrix.map(f64::from);
                 if curve.source.world_matrix != matrix {
@@ -600,7 +610,8 @@ impl SceneHydrator {
     /// Applies a skeleton-pose-only projection produced by
     /// [`StageService::sample_skeleton_poses`].
     ///
-    /// Updates only [`SkeletonPoseComp`] (the per-frame joint palette) for the
+    /// Updates [`SkeletonPoseComp`] (the per-frame joint palette) and deformed
+    /// mesh bounds for the
     /// projected skeletons, leaving all mesh geometry, materials, and skin
     /// bindings untouched. Use this for skeletal animation frames where the mesh
     /// topology is static and only the joint transforms change — the GPU
@@ -620,7 +631,65 @@ impl SceneHydrator {
                 record: rec.clone(),
             });
         }
+        let scope = projection.skeleton_poses.iter().map(|r| r.skeleton).collect();
+        self.refresh_skinned_bounds(&scope, &HashSet::new());
         Ok(())
+    }
+
+    /// Mesh extent plugins return undeformed points, not the GPU-displayed pose.
+    /// Project the same deformation as rendering into both world and local
+    /// bounds. Local bounds size analytic approximations; world bounds drive
+    /// viewport/raycast broad phases. Scope includes mesh or skeleton identities
+    /// so pose-only sampling updates dependents without rehydrating geometry.
+    fn refresh_skinned_bounds(&mut self, scope: &HashSet<PrimId>, native_bounds: &HashSet<PrimId>) {
+        if scope.is_empty() { return; }
+        let entities: Vec<Entity> = self.world.iter_entities().filter_map(|e| {
+            let skin = e.get::<SkinBindingComp>()?;
+            (e.contains::<MeshComp>() && (scope.contains(&skin.record.prim) || scope.contains(&skin.record.skeleton)))
+                .then_some(e.id())
+        }).collect();
+        for entity in entities {
+            self.world.entity_mut(entity).insert(SkinnedMeshPoints::default());
+            // The native full projection calculates these exact world AND local
+            // extents while deforming for its skin-binding bounds. Reuse them;
+            // picking can lazily populate points if a ray reaches this mesh.
+            if self.world.get::<SkinBindingComp>(entity)
+                .is_some_and(|skin| native_bounds.contains(&skin.record.prim)) { continue; }
+            let points = mesh_world_points_cached(&self.world, entity);
+            if points.is_empty() { continue; }
+            let xf = self.world.get::<WorldTransform>(entity).map_or(Mat4::IDENTITY, |w| w.matrix);
+            if !xf.is_finite() || xf.determinant().abs() <= f32::MIN_POSITIVE { continue; }
+            let inverse = xf.inverse();
+            let mut minimum = Vec3::splat(f32::INFINITY);
+            let mut maximum = Vec3::splat(f32::NEG_INFINITY);
+            let mut local_minimum = minimum;
+            let mut local_maximum = maximum;
+            for &p in points.iter() {
+                let p = Vec3::from(p);
+                minimum = minimum.min(p);
+                maximum = maximum.max(p);
+                let local = inverse.transform_point3(p);
+                local_minimum = local_minimum.min(local);
+                local_maximum = local_maximum.max(local);
+            }
+            self.world.entity_mut(entity).insert(BoundsComp {
+                minimum: minimum.to_array(), maximum: maximum.to_array(),
+                local_minimum: local_minimum.to_array(), local_maximum: local_maximum.to_array(),
+            });
+        }
+    }
+
+    // A skeleton can be removed independently of a bound mesh outside its
+    // subtree. Drop that mesh's cached pose so queries use the existing missing-
+    // palette/rest fallback rather than points from the deleted skeleton.
+    fn invalidate_removed_skeleton_points(&mut self, removed: &HashSet<PrimId>) {
+        if removed.is_empty() { return; }
+        let entities: Vec<_> = self.world.iter_entities().filter(|e| e.contains::<SkinnedMeshPoints>()
+            && e.get::<SkinBindingComp>().is_some_and(|skin| removed.contains(&skin.record.skeleton)))
+            .map(|e| e.id()).collect();
+        for entity in entities {
+            self.world.entity_mut(entity).insert(SkinnedMeshPoints::default());
+        }
     }
 
     /// Applies a full or partial viewport projection produced by
@@ -921,6 +990,21 @@ impl SceneHydrator {
             });
             upserts += 1;
         }
+        let skin_scope = projection.skin_bindings.iter().map(|r| r.prim)
+            .chain(projection.skeleton_poses.iter().map(|r| r.skeleton))
+            .chain(projection.meshes.iter().map(|r| r.prim))
+            .chain(projection.transforms.iter().map(|r| r.prim))
+            .chain(projection.bounds.iter().map(|r| r.prim)).collect();
+        let bounds_by_prim: HashMap<_, _> = projection.bounds.iter().map(|b| (b.prim, b)).collect();
+        let native_bounds = projection.skin_bindings.iter().filter_map(|skin| {
+            let sampled = skin.skinned_bounds?;
+            let bounds = bounds_by_prim.get(&skin.prim)?;
+            // Old/custom projections with rest-pose mesh extents still require
+            // the exact fallback. Never trust a retained SkinBindingComp's bounds
+            // on a later palette-only frame.
+            (sampled.minimum == bounds.minimum && sampled.maximum == bounds.maximum).then_some(skin.prim)
+        }).collect();
+        self.refresh_skinned_bounds(&skin_scope, &native_bounds);
 
         // ── PointInstancers ───────────────────────────────────────────────
         for rec in &projection.point_instancers {

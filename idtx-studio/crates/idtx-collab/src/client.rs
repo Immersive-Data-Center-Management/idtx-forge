@@ -35,6 +35,7 @@ use crate::{
 /// decomposed TRS verbatim avoids an Euler round-trip through a rebuilt matrix.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RemoteEditKind {
+    SetApiSchemas { operations: Vec<crate::proto::ApiSchemaListOperation>, replace: bool },
     /// Authoritative default values, including our own echo and snapshot replay.
     SetAttributes { attributes: Vec<crate::proto::PrimAttribute> },
     /// Correlated completion; retire this request's predictions after application.
@@ -80,6 +81,8 @@ pub enum RemoteEditKind {
         width: Option<f64>,
         length: Option<f64>,
         world: Option<RemoteWorldTransform>,
+        /// Defaults carried inline with creation, including computed extent.
+        attributes: Vec<crate::proto::PrimAttribute>,
     },
     /// A typeless reference/payload prim the server authored (`PrimType::Ref`).
     /// `RemoteEdit::prim_path` is the full server-chosen path; the session authors
@@ -91,6 +94,7 @@ pub enum RemoteEditKind {
         as_payload: bool,
         reference_path: String,
         world: Option<RemoteWorldTransform>,
+        attributes: Vec<crate::proto::PrimAttribute>,
     },
     /// A prim active-state change the server authored (our own echo, a peer's
     /// soft delete / undo, or a join-snapshot replay). `RemoteEdit::prim_path` is
@@ -515,7 +519,7 @@ impl CollabClient {
             embedded_wire_from_usd(embedded_matrix(value))));
         self.admit_embedded(base_message::Payload::CreatePrim(CreatePrimRequest {
             session_id:self.session_id.clone(), parent_path:parent_path.into(), r#type:prim_type as i32,
-            ref_type:None, reference_path:None, world_transform }))
+            ref_type:None, reference_path:None, world_transform, attributes: Vec::new() }))
     }
 
     /// Admit a local transform in the remote prim's parent frame. This never
@@ -530,6 +534,28 @@ impl CollabClient {
         self.admit_embedded(base_message::Payload::XformUpdate(TransformUpdate {
             session_id:self.session_id.clone(), usd_file:String::new(), prim_path:prim_path.into(),
             transform:Some(transform), timestamp:now_millis() }))
+    }
+
+    /// Server-authoritative payload/reference creation with explicit placement.
+    pub fn send_create_reference_tracked(&self, parent: &str, asset: &str, as_payload: bool,
+        local_transform: RemoteWorldTransform) -> Option<u64> {
+        if !embedded_path(parent, true) || asset.is_empty() || asset.len() > 4096
+            || asset.chars().any(char::is_control) || !finite_transform(&local_transform) { return None; }
+        self.admit_embedded(base_message::Payload::CreatePrim(CreatePrimRequest {
+            session_id: self.session_id.clone(), parent_path: parent.into(), r#type: PrimType::Ref as i32,
+            ref_type: Some(if as_payload { PrimRefType::Payload } else { PrimRefType::Reference } as i32),
+            reference_path: Some(asset.into()),
+            world_transform: Some(crate::proto::create_prim_request::WorldTransform::Matrix(
+                embedded_wire_from_usd(embedded_matrix(local_transform)))),
+            attributes: Vec::new(),
+        }))
+    }
+
+    pub fn send_api_schemas_tracked(&self, prim_path: &str, operations: Vec<crate::proto::ApiSchemaListOperation>) -> Option<u64> {
+        if !embedded_path(prim_path, false) || !valid_api_operations(&operations) { return None; }
+        self.admit_embedded(base_message::Payload::SetPrimApiSchemas(crate::proto::SetPrimApiSchemasRequest {
+            session_id: self.session_id.clone(), prim_path: prim_path.into(), operations,
+        }))
     }
 
     pub fn send_set_prim_active_tracked(&self, prim_path: &str, active: bool) -> Option<u64> {
@@ -548,7 +574,7 @@ impl CollabClient {
         operations.progress(self.applied_seq());
         let request_id = self.journal.lock().ok()?.allocate_id();
         operations.admit(BaseMessage { session_id:Some(self.session_id.clone()), request_id,
-            server_seq:self.applied_seq(), payload:Some(payload) }).then_some(request_id)
+            server_seq:self.applied_seq(), payload:Some(payload), ..Default::default() }).then_some(request_id)
     }
 
     /// One terminal result for each admitted tracked operation. Drain regularly
@@ -641,8 +667,10 @@ impl CollabClient {
         reference_path: &str,
         as_payload: bool,
     ) -> bool {
-        // Core embedded-v1 deliberately excludes external asset composition.
-        if self.embedded.is_some() { return false; }
+        if self.embedded.is_some() {
+            return self.send_create_reference_tracked(parent_path, reference_path, as_payload,
+                RemoteWorldTransform::Separate { translation: [0.0; 3], rotation_deg: [0.0; 3], scale: [1.0; 3] }).is_some();
+        }
         let ref_type = if as_payload {
             PrimRefType::Payload
         } else {
@@ -705,6 +733,7 @@ impl CollabClient {
                 session_id: self.session_id.clone(), prim_path: prim_path.into(), attributes: unique,
             })),
             request_id, server_seq: 0,
+            ..Default::default()
         };
         self.enqueue(DeferredEdit::Attributes(request)).then_some(request_id)
     }
@@ -1356,8 +1385,12 @@ fn run_loop(
                 if let tungstenite::Message::Binary(data) = &msg
                     && let Ok(base) = BaseMessage::decode(data.as_ref()) {
                     if let Some(embedded) = embedded
-                        && let Ok(metadata) = crate::embedded::EnvelopeMetadata::decode(data.as_ref())
-                        && embedded.lock().is_ok_and(|mut operations| operations.observe(&base, &metadata)) { continue; }
+                        && let Ok(mut operations) = embedded.lock() {
+                        if let Some(base_message::Payload::Handshake(handshake)) = &base.payload {
+                            operations.set_epoch(&handshake.membership_id, &handshake.epoch);
+                        }
+                        if operations.observe(&base, &crate::embedded::EnvelopeMetadata::from(&base)) { continue; }
+                    }
                     if let Some(base_message::Payload::SetPrimAttributesAck(ack)) = &base.payload {
                         queue_attribute_ack(&base, ack, commit_gate, inbound, synced);
                         continue;
@@ -1569,9 +1602,11 @@ fn flush_outbound_creates(
                 // idtx-studio never requests a placement: the server (or the
                 // prim's parent) decides the new prim's transform.
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: *request_id,
             server_seq: creates[0].base_seq,
+            ..Default::default()
         };
         let buf = msg.encode_to_vec();
         let create = creates.remove(0);
@@ -1645,6 +1680,7 @@ fn flush_outbound_set_active(
             })),
             request_id: *request_id,
             server_seq: changes[0].base_seq,
+            ..Default::default()
         };
         let buf = msg.encode_to_vec();
         let change = changes.remove(0);
@@ -1700,7 +1736,7 @@ fn handle_msg(
         return;
     };
     let request_id = base.request_id;
-    let metadata = crate::embedded::EnvelopeMetadata::decode(data.as_ref()).unwrap_or_default();
+    let metadata = crate::embedded::EnvelopeMetadata::from(&base);
     let envelope = |seq, path, kind| {
         let mut edit = crate::client::envelope(seq, path, kind);
         edit.request_id = request_id;
@@ -1717,6 +1753,15 @@ fn handle_msg(
     };
 
     match base.payload {
+        Some(base_message::Payload::SetPrimApiSchemasBroadcast(broadcast)) => {
+            if !valid_api_operations(&broadcast.operations) {
+                invalid_envelope(inbound, server_seq, "invalid API-schema operations");
+                return;
+            }
+            adopt_seq(base_seq);
+            inbound.lock().expect("inbound queue").push_back(envelope(server_seq, broadcast.prim_path,
+                RemoteEditKind::SetApiSchemas { operations: broadcast.operations, replace: broadcast.replace }));
+        }
         Some(base_message::Payload::SetPrimAttributesBroadcast(broadcast)) => {
             if let Err(reason) = crate::attributes::validate_attributes(&broadcast.attributes) {
                 synced.store(false, Ordering::Release);
@@ -1763,6 +1808,12 @@ fn handle_msg(
             // before SnapshotComplete). Queue it on the SAME ordered inbound
             // stream as transforms so a transform positioning this prim can never
             // be applied before the prim is authored.
+            if !bc.attributes.is_empty()
+                && let Err(reason) = crate::attributes::validate_attributes(&bc.attributes) {
+                synced.store(false, Ordering::Release);
+                invalid_envelope(inbound, server_seq, &reason);
+                return;
+            }
             adopt_seq(base_seq);
             let Ok(ptype) = PrimType::try_from(bc.r#type) else {
                 debug!(session_id, r#type = bc.r#type, "ignoring unknown prim type");
@@ -1791,6 +1842,7 @@ fn handle_msg(
                     as_payload,
                     reference_path,
                     world,
+                    attributes: bc.attributes,
                 }
             } else {
                 let Some(type_name) = ptype.usd_type_name() else {
@@ -1807,6 +1859,7 @@ fn handle_msg(
                     width: bc.width,
                     length: bc.length,
                     world,
+                    attributes: bc.attributes,
                 }
             };
             if let Ok(mut q) = inbound.lock() {
@@ -1930,18 +1983,24 @@ fn handle_msg(
             // stage over REST before connecting, so `usd_uri` is not needed here.
             debug!(session_id, usd_path = %h.usd_path, "collab handshake received");
         }
+        Some(base_message::Payload::MutationReceipt(_)) => {
+            // Historical evidence only: replaying canonical_frames would apply
+            // old mutations again and could overwrite newer scene state.
+        }
         Some(
             base_message::Payload::XformUpdate(_)
             | base_message::Payload::CreatePrim(_)
             | base_message::Payload::SetPrimActive(_)
             | base_message::Payload::SnapshotRequest(_)
-            | base_message::Payload::SetPrimAttributes(_),
+            | base_message::Payload::SetPrimAttributes(_)
+            | base_message::Payload::SetPrimApiSchemas(_),
         ) => {
             // Client→server only; a server never sends these. Ignore defensively.
             debug!(session_id, "ignoring unexpected inbound client→server message");
         }
         // Attribute Acks are correlated by the worker's shared ledger.
-        Some(base_message::Payload::SetPrimAttributesAck(_)) | None => {}
+        Some(base_message::Payload::SetPrimAttributesAck(_))
+        | Some(base_message::Payload::SetPrimApiSchemasAck(_)) | None => {}
     }
 }
 
@@ -1953,15 +2012,28 @@ fn attribute_bytes(attribute: &crate::proto::PrimAttribute) -> usize {
 
 fn remote_edit_bytes(edit: &RemoteEdit) -> usize {
     512 + edit.prim_path.len() + match &edit.kind {
+        RemoteEditKind::SetApiSchemas { operations, .. } => operations.iter().map(|op|
+            32 + op.schemas.iter().map(|name| 24 + name.len()).sum::<usize>()).sum(),
         RemoteEditKind::SetAttributes { attributes } => attributes.iter().map(attribute_bytes).sum(),
         RemoteEditKind::AttributesAcknowledged { attributes, failed, .. } => attributes.iter().map(attribute_bytes).sum::<usize>()
             + failed.iter().map(|error| 64 + error.name.len() + error.detail.len()).sum::<usize>(),
         RemoteEditKind::Invalid { reason } => reason.len(),
-        RemoteEditKind::CreatePrim { type_name, axis, .. } => type_name.len() + axis.as_ref().map_or(0, String::len),
-        RemoteEditKind::CreateReference { reference_path, .. } => reference_path.len(),
+        RemoteEditKind::CreatePrim { type_name, axis, attributes, .. } => type_name.len() + axis.as_ref().map_or(0, String::len)
+            + attributes.iter().map(attribute_bytes).sum::<usize>(),
+        RemoteEditKind::CreateReference { reference_path, attributes, .. } => reference_path.len()
+            + attributes.iter().map(attribute_bytes).sum::<usize>(),
         RemoteEditKind::LayerReloaded { usd_path, usd_uri } => usd_path.len() + usd_uri.len(),
         _ => 0,
     }
+}
+
+fn valid_api_operations(operations: &[crate::proto::ApiSchemaListOperation]) -> bool {
+    operations.len() <= 64 && operations.iter().all(|operation|
+        matches!(crate::proto::ApiSchemaListOpType::try_from(operation.r#type), Ok(kind)
+            if kind != crate::proto::ApiSchemaListOpType::Unspecified) && operation.schemas.len() <= 256
+            && operation.schemas.iter().all(|name| !name.is_empty() && name.len() <= 256
+                && name.split(':').all(|part| !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))))
 }
 
 fn envelope(server_seq: u64, prim_path: String, kind: RemoteEditKind) -> RemoteEdit {
@@ -2089,9 +2161,11 @@ fn make_handshake(session_id: &str) -> BaseMessage {
             session_layer: String::new(),
             usd_path: String::new(),
             usd_uri: String::new(),
+            ..Default::default()
         })),
         request_id: 0,
         server_seq: 0,
+        ..Default::default()
     }
 }
 
@@ -2145,6 +2219,7 @@ fn make_xform_update(
         request_id,
         // The base of this update: the highest server_seq applied so far.
         server_seq: base_seq,
+        ..Default::default()
     }
 }
 
@@ -2199,6 +2274,18 @@ mod tests {
         tungstenite::Message::Binary(buf.into())
     }
 
+    fn creation_attributes() -> Vec<crate::proto::PrimAttribute> {
+        vec![crate::proto::PrimAttribute {
+            name: "extent".into(),
+            type_name: "float3".into(),
+            value: Some(crate::proto::AttributeValue {
+                doubles: vec![-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                is_array: true,
+                ..Default::default()
+            }),
+        }]
+    }
+
     #[test]
     fn attribute_admission_rechecks_sync_after_waiting_for_disconnect_cleanup() {
         // Stop an asynchronously failed connection so this test controls the
@@ -2250,6 +2337,7 @@ mod tests {
             })),
             request_id: 0,
             server_seq,
+            ..Default::default()
         })
     }
 
@@ -2402,9 +2490,10 @@ mod tests {
         let mut base_seq = 0;
         let frame = encode(&BaseMessage {
             session_id: Some("s1".into()),
-            payload: Some(base_message::Payload::SnapshotComplete(SnapshotComplete {})),
+            payload: Some(base_message::Payload::SnapshotComplete(SnapshotComplete::default())),
             request_id: 0,
             server_seq: 42,
+            ..Default::default()
         });
         let mut pending_creates = std::collections::HashMap::new();
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
@@ -2428,6 +2517,7 @@ mod tests {
             })),
             request_id: 7,
             server_seq: 10,
+            ..Default::default()
         });
         let mut pending_creates = std::collections::HashMap::new();
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
@@ -2446,6 +2536,7 @@ mod tests {
         let synced = AtomicBool::new(false);
         let mut base_seq = 0;
         let mut pending_creates = std::collections::HashMap::new();
+        let attributes = creation_attributes();
         let frame = encode(&BaseMessage {
             session_id: Some("s1".into()),
             payload: Some(base_message::Payload::CreatePrimBroadcast(CreatePrimBroadcast {
@@ -2461,9 +2552,11 @@ mod tests {
                 ref_type: None,
                 reference_path: None,
                 world_transform: None,
+                attributes: attributes.clone(),
             })),
             request_id: 0,
             server_seq: 6,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
         assert_eq!(base_seq, 6, "create broadcast server_seq must advance base");
@@ -2480,6 +2573,7 @@ mod tests {
                 width: None,
                 length: None,
                 world: None,
+                attributes,
             },
             "the server-authored attribute values must be carried, not dropped"
         );
@@ -2507,9 +2601,11 @@ mod tests {
                 ref_type: None,
                 reference_path: None,
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: 0,
             server_seq: 1,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
         let edit = inbound.lock().unwrap().pop_front().unwrap();
@@ -2523,6 +2619,7 @@ mod tests {
         let synced = AtomicBool::new(false);
         let mut base_seq = 0;
         let mut pending_creates = std::collections::HashMap::new();
+        let attributes = creation_attributes();
         let frame = encode(&BaseMessage {
             session_id: Some("s1".into()),
             payload: Some(base_message::Payload::CreatePrimBroadcast(CreatePrimBroadcast {
@@ -2538,9 +2635,11 @@ mod tests {
                 ref_type: Some(PrimRefType::Payload as i32),
                 reference_path: Some("../assets/car.usda".into()),
                 world_transform: None,
+                attributes: attributes.clone(),
             })),
             request_id: 0,
             server_seq: 8,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
         let edit = inbound.lock().unwrap().pop_front().unwrap();
@@ -2551,9 +2650,66 @@ mod tests {
                 as_payload: true,
                 reference_path: "../assets/car.usda".into(),
                 world: None,
+                attributes,
             },
             "a PAYLOAD REF broadcast must decode to a payload CreateReference"
         );
+    }
+
+    #[test]
+    fn invalid_inline_attributes_block_creation_before_application() {
+        let inbound = Mutex::new(VecDeque::new());
+        let events = Mutex::new(VecDeque::new());
+        let synced = AtomicBool::new(true);
+        let mut base_seq = 3;
+        let mut attributes = creation_attributes();
+        attributes[0].value = None;
+        let frame = encode(&BaseMessage {
+            server_seq: 4,
+            payload: Some(base_message::Payload::CreatePrimBroadcast(CreatePrimBroadcast {
+                parent_path: "/World".into(),
+                prim_name: "Cube".into(),
+                r#type: PrimType::Cube as i32,
+                attributes,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        handle_msg(frame, &inbound, &events, &synced, &mut base_seq,
+            &mut HashMap::new(), &mut HashMap::new(), "s1");
+        let queue = inbound.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(queue[0].kind, RemoteEditKind::Invalid { .. }));
+        assert!(!synced.load(Ordering::Acquire));
+        assert_eq!(base_seq, 3);
+    }
+
+    #[test]
+    fn mutation_receipts_do_not_reapply_historical_edits() {
+        let inbound = Mutex::new(VecDeque::new());
+        let events = Mutex::new(VecDeque::new());
+        let synced = AtomicBool::new(true);
+        let mut base_seq = 8;
+        let historical = BaseMessage {
+            server_seq: 2,
+            payload: Some(base_message::Payload::SetPrimActiveBroadcast(crate::proto::SetPrimActiveBroadcast {
+                prim_path: "/World/Cube".into(), active: false,
+            })),
+            ..Default::default()
+        };
+        let frame = encode(&BaseMessage {
+            server_seq: 9,
+            payload: Some(base_message::Payload::MutationReceipt(crate::proto::MutationReceipt {
+                canonical_frames: vec![historical.encode_to_vec()], status: "applied".into(),
+            })),
+            ..Default::default()
+        });
+        handle_msg(frame, &inbound, &events, &synced, &mut base_seq,
+            &mut HashMap::new(), &mut HashMap::new(), "s1");
+        assert!(inbound.lock().unwrap().is_empty());
+        assert!(events.lock().unwrap().is_empty());
+        assert!(synced.load(Ordering::Acquire));
+        assert_eq!(base_seq, 8);
     }
 
     #[test]
@@ -2578,9 +2734,11 @@ mod tests {
                 ref_type: None,
                 reference_path: Some("car.usda".into()),
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: 0,
             server_seq: 1,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut std::collections::HashMap::new(), &mut std::collections::HashMap::new(), "s1");
         let edit = inbound.lock().unwrap().pop_front().unwrap();
@@ -2617,9 +2775,11 @@ mod tests {
                         1.0,
                     ]),
                 )),
+                attributes: Vec::new(),
             })),
             request_id: 0,
             server_seq: 3,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut std::collections::HashMap::new(), &mut std::collections::HashMap::new(), "s1");
         let edit = inbound.lock().unwrap().pop_front().unwrap();
@@ -2681,6 +2841,7 @@ mod tests {
             })),
             request_id: 7,
             server_seq: 3,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
         assert!(
@@ -2728,6 +2889,7 @@ mod tests {
             })),
             request_id: 9,
             server_seq: 12,
+            ..Default::default()
         });
         handle_msg(frame, &inbound, &events, &synced, &mut base_seq, &mut pending_creates, &mut std::collections::HashMap::new(), "s1");
         assert!(pending_creates.is_empty(), "successful create ack is consumed");
@@ -2809,6 +2971,7 @@ mod tests {
             )),
             request_id: 0,
             server_seq: 14,
+            ..Default::default()
         });
         handle_msg(
             frame,
@@ -2854,6 +3017,7 @@ mod tests {
             })),
             request_id: 5,
             server_seq: 3,
+            ..Default::default()
         });
         handle_msg(
             frame,
@@ -2907,6 +3071,7 @@ mod tests {
             })),
             request_id: 6,
             server_seq: 15,
+            ..Default::default()
         });
         handle_msg(
             frame,

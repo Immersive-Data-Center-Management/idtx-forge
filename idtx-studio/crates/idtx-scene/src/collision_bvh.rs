@@ -10,9 +10,9 @@
 //! # Single source of truth
 //!
 //! The BVH is a **derived projection** of the revisioned [`BoundsComp`] world
-//! AABBs — a *cache*, never independent state. The `UsdStage` remains the sole
+//! AABBs plus authored collision extents — a *cache*, never independent state. The `UsdStage` remains the sole
 //! source of truth (per `CLAUDE.md`): [`CollisionBvh::build`] reads the live
-//! `BoundsComp`s, and [`CollisionBvh::refit`] re-reads them for the entities a
+//! bounds through `picking_bounds`, and [`CollisionBvh::refit`] re-reads them for the entities a
 //! domain-classified change touched. A `TOPOLOGY` notice rebuilds; a
 //! `TRANSFORM`/`GEOMETRY` notice refits the affected leaves and propagates the
 //! enlarged AABBs to the root.
@@ -20,7 +20,8 @@
 //! # Equivalence guarantee
 //!
 //! Leaves run the identical [`crate::picking::ray_aabb`] slab test the linear
-//! scan uses, over the identical `ViewportPickable + BoundsComp` entity set.
+//! scan uses (including collision surfaces outside the render extent), over the
+//! identical `ViewportPickable + BoundsComp` entity set.
 //! Internal nodes are culled only by a conservative slab test (a parent AABB
 //! always contains its children), so [`query_ray`](CollisionBvh::query_ray)
 //! returns exactly the `(entity, t)` pairs the linear scan would — the BVH
@@ -38,7 +39,7 @@ use bevy_ecs::prelude::*;
 use glam::Vec3;
 
 use crate::components::{BoundsComp, ViewportPickable};
-use crate::picking::ray_aabb;
+use crate::picking::{picking_bounds, ray_aabb};
 
 /// Sentinel for "no node" in a [`BvhNode`] index slot (parent of the root,
 /// children of a leaf).
@@ -56,13 +57,6 @@ impl Aabb {
         min: Vec3::splat(f32::INFINITY),
         max: Vec3::splat(f32::NEG_INFINITY),
     };
-
-    fn from_bounds(b: &BoundsComp) -> Self {
-        Self {
-            min: Vec3::from(b.minimum),
-            max: Vec3::from(b.maximum),
-        }
-    }
 
     fn union(self, other: Self) -> Self {
         Self {
@@ -179,7 +173,8 @@ impl CollisionBvh {
         {
             let mut q = world.query_filtered::<(Entity, &BoundsComp), With<ViewportPickable>>();
             for (entity, bounds) in q.iter(world) {
-                leaves.push((entity, Aabb::from_bounds(bounds)));
+                let (min, max) = picking_bounds(world, entity, bounds);
+                leaves.push((entity, Aabb { min, max }));
             }
         }
 
@@ -244,7 +239,8 @@ impl CollisionBvh {
             let Some(bounds) = world.get::<BoundsComp>(entity) else {
                 continue;
             };
-            self.nodes[leaf as usize].aabb = Aabb::from_bounds(bounds);
+            let (min, max) = picking_bounds(world, entity, bounds);
+            self.nodes[leaf as usize].aabb = Aabb { min, max };
             self.propagate(leaf);
         }
 

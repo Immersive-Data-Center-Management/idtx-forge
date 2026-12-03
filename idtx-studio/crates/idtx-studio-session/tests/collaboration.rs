@@ -184,7 +184,7 @@ fn immediate_create_is_dirty_and_commits_only_after_authoritative_application() 
 }
 
 fn frame(seq: u64, payload: base_message::Payload) -> BaseMessage {
-    BaseMessage { session_id: Some("test".into()), server_seq: seq, payload: Some(payload), request_id: 0 }
+    BaseMessage { session_id: Some("test".into()), server_seq: seq, payload: Some(payload), request_id: 0, ..Default::default() }
 }
 
 fn separate(path: &str, seq: u64) -> BaseMessage {
@@ -198,7 +198,7 @@ fn separate(path: &str, seq: u64) -> BaseMessage {
 }
 
 fn snapshot(seq: u64) -> BaseMessage {
-    frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))
+    frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))
 }
 
 fn plane(width: f64) -> BaseMessage {
@@ -587,6 +587,65 @@ fn failed_usd_edit_cannot_advance_to_the_following_snapshot() {
 fn double_attribute(name: &str, value: f64) -> proto::PrimAttribute {
     proto::PrimAttribute { name: name.into(), type_name: "double".into(),
         value: Some(proto::AttributeValue { doubles: vec![value], ..Default::default() }) }
+}
+
+#[test]
+#[ignore = "links OpenUSD + headless wgpu"]
+fn inline_creation_attributes_apply_to_primitives_and_references_without_echo() {
+    for reference in [false, true] {
+        let mut session = open();
+        let values = vec![double_attribute("customValue", 2.5), proto::PrimAttribute {
+            name: "extent".into(), type_name: "float3".into(),
+            value: Some(proto::AttributeValue {
+                doubles: vec![-2.0, -3.0, -4.0, 2.0, 3.0, 4.0],
+                is_array: true, ..Default::default()
+            }),
+        }];
+        let create = proto::CreatePrimBroadcast {
+            parent_path: "/World".into(), prim_name: "Created".into(),
+            r#type: if reference { proto::PrimType::Ref } else { proto::PrimType::Cube } as i32,
+            reference_path: reference.then(|| "./asset-b.usda".into()),
+            attributes: values, ..Default::default()
+        };
+        let peer = apply_frames(&mut session, vec![
+            frame(7, base_message::Payload::CreatePrimBroadcast(create)), snapshot(7),
+        ]);
+        let value = session.stage().read_sync_attribute("/World/Created", "customValue").unwrap().unwrap();
+        assert_eq!(value.value.doubles, [2.5]);
+        let extent = session.stage().read_sync_attribute("/World/Created", "extent").unwrap().unwrap();
+        assert_eq!(extent.type_name, "float3");
+        assert!(extent.value.is_array);
+        assert_eq!(extent.value.doubles, [-2.0, -3.0, -4.0, 2.0, 3.0, 4.0]);
+        for _ in 0..3 { session.tick().unwrap(); }
+        assert!(peer.received.recv_timeout(Duration::from_millis(100)).is_err(), "inline authority must not echo");
+    }
+}
+
+#[test]
+#[ignore = "links OpenUSD + headless wgpu"]
+fn failed_inline_attribute_application_rolls_back_creation() {
+    let mut session = open();
+    let before = session.root_layer_snapshot().unwrap();
+    let (peer, client) = Peer::connect();
+    // Valid on the wire, but incompatible with Cube's composed double size.
+    let create = proto::CreatePrimBroadcast {
+        parent_path: "/World".into(), prim_name: "Invalid".into(),
+        r#type: proto::PrimType::Cube as i32, size: Some(2.0),
+        attributes: vec![proto::PrimAttribute {
+            name: "size".into(), type_name: "token".into(),
+            value: Some(proto::AttributeValue { strings: vec!["invalid".into()], ..Default::default() }),
+        }], ..Default::default()
+    };
+    peer.send.send(vec![frame(7, base_message::Payload::CreatePrimBroadcast(create)), snapshot(7)]).unwrap();
+    session.attach_collab(client);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if session.tick().is_err() { break; }
+        assert!(Instant::now() < deadline, "expected inline attribute failure");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(session.root_layer_snapshot().unwrap(), before);
+    assert!(!session.collab_is_synced());
 }
 
 fn attributes(path: &str, seq: u64, values: Vec<proto::PrimAttribute>) -> BaseMessage {

@@ -10,6 +10,8 @@ struct Payload {
     context: serde_json::Value,
     #[serde(default)]
     connections: Vec<AttributeConnection>,
+    #[serde(default)]
+    as_payload: bool,
 }
 
 pub fn valid_identifier(name: &str) -> bool {
@@ -83,7 +85,7 @@ pub fn validate_reference(
 
 pub(crate) fn decode_payload(
     payload: &str,
-) -> Result<(String, Vec<AttributeConnection>), ErrorCode> {
+) -> Result<(String, Vec<AttributeConnection>, bool), ErrorCode> {
     if payload.len() > MAX_SPAWN_PAYLOAD_BYTES {
         return Err(ErrorCode::InvalidArgument);
     }
@@ -94,12 +96,19 @@ pub(crate) fn decode_payload(
     {
         return Err(ErrorCode::InvalidArgument);
     }
-    Ok((context, decoded.connections))
+    Ok((context, decoded.connections, decoded.as_payload))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_extension_is_explicit_and_legacy_requests_remain_references() {
+        assert!(!decode_payload(r#"{"context":{}}"#).unwrap().2);
+        assert!(decode_payload(r#"{"context":{},"as_payload":true}"#).unwrap().2);
+        assert!(decode_payload(r#"{"context":{},"as_payload":"true"}"#).is_err());
+    }
 
     fn xform() -> Xform {
         Xform {

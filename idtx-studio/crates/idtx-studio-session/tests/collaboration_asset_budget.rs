@@ -41,7 +41,7 @@ fn slow_asset_preparation_preserves_responsive_ordered_application() {
         for payload in [base_message::Payload::CreatePrimBroadcast(proto::CreatePrimBroadcast {
             parent_path: "/World".into(), prim_name: "Asset".into(), r#type: proto::PrimType::Ref as i32,
             reference_path: Some(url), ..Default::default()
-        }), base_message::Payload::SnapshotComplete(proto::SnapshotComplete {})] {
+        }), base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default())] {
             socket.send(tungstenite::Message::Binary(BaseMessage { payload: Some(payload), server_seq: 7, ..Default::default() }.encode_to_vec().into())).unwrap();
         }
         let _ = wait.recv_timeout(Duration::from_secs(5));

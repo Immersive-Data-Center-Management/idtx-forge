@@ -76,7 +76,7 @@ of time.
 
 ### Build Commands
 
-Run all commands from the repository root.
+Run these commands from `idtx-forge/` (the directory containing `SConstruct`).
 
 ```bash
 # Default build (release). Bootstraps OpenUSD on first run,
@@ -86,7 +86,7 @@ scons
 # Debug build
 scons target=debug
 
-# Build and run the unit tests (compiles tests/*.cpp into bin/IdtxForge-tests)
+# Build and install the unit tests (compiles tests/*.cpp into bin/IdtxForge-tests)
 scons tests=1
 
 # Execute tests, including native file-publication failures and USD rewrites
@@ -95,7 +95,21 @@ python tests/test_file_publication_crashes.py build/file-publication-crash
 # On Windows, use bin/IdtxForge-tests.exe and build/file-publication-crash.exe.
 ```
 
-Available build arguments:
+### Standalone maintenance gate
+
+The PR maintenance gate also has a standalone CMake entry point using an existing
+OpenUSD monolithic install (`IDTX_USD_DIR`):
+
+```sh
+cmake -S tests -B build/pr-maintenance -DCMAKE_BUILD_TYPE=Release
+cmake --build build/pr-maintenance --config Release --parallel 3
+ctest --test-dir build/pr-maintenance -C Release --output-on-failure
+```
+
+It executes dependency-discovery, USD/USDZ rewrite, native publication and
+process-termination recovery regressions on macOS and Windows.
+
+### SCons build arguments
 
 | Argument | Values | Default | Description |
 |----------|--------|---------|-------------|

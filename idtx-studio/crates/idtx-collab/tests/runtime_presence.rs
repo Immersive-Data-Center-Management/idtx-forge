@@ -42,7 +42,8 @@ fn presence_is_independent_of_snapshot_application_and_edit_journal() {
                     session_id: Some("presence-test".into()),
                     request_id: 0,
                     server_seq: 42,
-                    payload: Some(base_message::Payload::SnapshotComplete(SnapshotComplete {})),
+                    payload: Some(base_message::Payload::SnapshotComplete(SnapshotComplete::default())),
+                    ..Default::default()
                 }
                 .encode_to_vec()
                 .into(),

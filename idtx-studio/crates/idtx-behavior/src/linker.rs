@@ -924,11 +924,11 @@ pub fn build_linker(
                 let Some(payload) = read_string(&mut caller, payload_ptr, payload_len) else {
                     return ErrorCode::InvalidArgument.as_u32();
                 };
-                let (context, connections) = match crate::spawn::decode_payload(&payload) {
+                let (context, connections, as_payload) = match crate::spawn::decode_payload(&payload) {
                     Ok(decoded) => decoded,
                     Err(error) => return error.as_u32(),
                 };
-                match caller.data_mut().post_reference_spawn(
+                match caller.data_mut().post_asset_spawn(
                     WireEntity::from_bits(parent),
                     name,
                     prototype,
@@ -936,6 +936,7 @@ pub fn build_linker(
                     context,
                     connections,
                     /* wants_callback */ false,
+                    as_payload,
                 ) {
                     Ok(ticket) => {
                         if write_checked(&mut caller, ticket_ptr, bytemuck::bytes_of(&ticket)) {
@@ -987,11 +988,11 @@ pub fn build_linker(
                 let Some(payload) = read_string(&mut caller, payload_ptr, payload_len) else {
                     return ErrorCode::InvalidArgument.as_u32();
                 };
-                let (context, connections) = match crate::spawn::decode_payload(&payload) {
+                let (context, connections, as_payload) = match crate::spawn::decode_payload(&payload) {
                     Ok(decoded) => decoded,
                     Err(error) => return error.as_u32(),
                 };
-                match caller.data_mut().post_reference_spawn(
+                match caller.data_mut().post_asset_spawn(
                     WireEntity::from_bits(parent),
                     name,
                     prototype,
@@ -999,6 +1000,7 @@ pub fn build_linker(
                     context,
                     connections,
                     /* wants_callback */ true,
+                    as_payload,
                 ) {
                     Ok(ticket) => {
                         if write_checked(&mut caller, ticket_ptr, bytemuck::bytes_of(&ticket)) {
@@ -1175,6 +1177,31 @@ pub fn build_linker(
                 ) {
                     Ok(()) => ErrorCode::Ok.as_u32(),
                     Err(e) => e.as_u32(),
+                }
+            },
+        )?;
+        linker.func_wrap(
+            "idtx",
+            "idtx_session_set_widget_image",
+            |mut caller: Caller<'_, HostState>, target: u64,
+             name_ptr: u32, name_len: u32, image_ptr: u32, image_len: u32| -> u32 {
+                if name_len == 0 || name_len > 256 || image_len > 4096 {
+                    return ErrorCode::InvalidArgument.as_u32();
+                }
+                let Some(name) = read_string(&mut caller, name_ptr, name_len) else {
+                    return ErrorCode::InvalidArgument.as_u32();
+                };
+                let Some(image) = read_string(&mut caller, image_ptr, image_len) else {
+                    return ErrorCode::InvalidArgument.as_u32();
+                };
+                if name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+                    || image.chars().any(char::is_control) {
+                    return ErrorCode::InvalidArgument.as_u32();
+                }
+                match caller.data_mut().post_session_edit(
+                    WireEntity::from_bits(target), SessionEditOp::SetWidgetImage { name, image },
+                ) {
+                    Ok(()) => ErrorCode::Ok.as_u32(), Err(error) => error.as_u32(),
                 }
             },
         )?;

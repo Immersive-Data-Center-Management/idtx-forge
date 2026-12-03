@@ -69,7 +69,7 @@ impl Drop for Server {
 }
 
 fn message(seq: u64, id: u64, payload: base_message::Payload) -> BaseMessage {
-    BaseMessage { server_seq: seq, request_id: id, session_id: Some("test".into()), payload: Some(payload) }
+    BaseMessage { server_seq: seq, request_id: id, session_id: Some("test".into()), payload: Some(payload), ..Default::default() }
 }
 
 fn read_headers(stream: &mut std::net::TcpStream) {
@@ -94,7 +94,7 @@ fn next(client: &CollabClient) -> idtx_collab::client::RemoteEdit {
 #[test]
 fn commit_waits_for_ack_and_application_and_defers_newer_edits() {
     let (server, client) = Server::new();
-    server.messages.send(message(7, 0, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))).unwrap();
+    server.messages.send(message(7, 0, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))).unwrap();
     client.acknowledge_inbound(&next(&client));
     client.send_transform("/Before".into(), [1.0; 16]);
     let started = Instant::now();
@@ -120,7 +120,7 @@ fn commit_waits_for_ack_and_application_and_defers_newer_edits() {
 #[test]
 fn rejected_operations_block_commit_without_http() {
     let (server, client) = Server::new();
-    server.messages.send(message(7, 0, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))).unwrap();
+    server.messages.send(message(7, 0, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))).unwrap();
     client.acknowledge_inbound(&next(&client));
     assert!(client.send_create_prim("/World", "Plane"));
     let commit = client.begin_commit().unwrap();

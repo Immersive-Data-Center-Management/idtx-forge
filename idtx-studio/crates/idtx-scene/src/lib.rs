@@ -39,6 +39,7 @@ pub mod picking;
 pub mod player;
 pub mod populator;
 pub mod schema_ext;
+pub mod skinning;
 pub mod stable_id;
 #[cfg(feature = "usd-extension")]
 pub mod widget;
@@ -100,6 +101,7 @@ pub use player::{
 pub use populator::{Populator, PopulatorRegistry};
 pub use schema_ext::{SchemaHydrationCtx, SchemaHydrator, SchemaHydratorRegistry};
 pub use stable_id::stable_prim_hash;
+pub use skinning::mesh_world_points;
 
 pub use idtx_usd::{
     DirtyDomains, PackedArcKind, PrimId, PrimSpecifier, PrimState, RenderPurpose, StageChangeBatch,

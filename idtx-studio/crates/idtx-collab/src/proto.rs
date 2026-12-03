@@ -1,6 +1,6 @@
 // Wire-protocol types for idtxcore collaboration.
 // Mirrors the authoritative server schemas:
-//   idtx-core/shared/proto_messages/{base,session,transform,prim,attribute}.proto
+//   idtx-core/shared/proto_messages/{base,session,transform,prim,attribute,api_schema}.proto
 // (proto3, package idtxcore).
 //
 // NOT auto-generated — committed to avoid a protoc / prost-build dependency.
@@ -15,10 +15,11 @@
 //     tracks the highest value it has applied and echoes it as
 //     the *base* on every outbound `TransformUpdate` (via `BaseMessage.server_seq`).
 //   - `request_id` (field 8) is a client-chosen per-update counter echoed back on the
-//     matching transform `Ack` or `SetPrimAttributesAck`. Attribute requests
-//     have no stale-base check; successes are confirmed by their ordered echo.
-//   - Connect sequence: Handshake → snapshot create/active/transform/attribute
-//     broadcasts → SnapshotComplete. The client MUST NOT send before the
+//     matching `Ack`, `SetPrimAttributesAck` or `SetPrimApiSchemasAck`.
+//     Attribute and API-schema requests have no stale-base check; successes
+//     are confirmed by their ordered echo.
+//   - Connect sequence: Handshake → snapshot creation/API-schema/attribute/
+//     active/transform broadcasts → SnapshotComplete. The client MUST NOT send before the
 //     complete snapshot has been applied.
 
 #![allow(clippy::derive_partial_eq_without_eq)] // f64 fields prevent Eq
@@ -229,11 +230,16 @@ pub struct CreatePrimRequest {
     #[prost(string, optional, tag = "5")]
     pub reference_path: Option<String>,
     /// Optional **local** transform of the new prim, relative to its parent,
-    /// authored verbatim by the server (no world→local conversion). idtx-studio
-    /// never sets this on outbound creates (the prim inherits its parent's
-    /// transform), but the field exists so a future client/server may request one.
+    /// authored verbatim by the server (no world→local conversion). Tracked
+    /// embedded creates supply initial placement; asset children use identity.
     #[prost(oneof = "create_prim_request::WorldTransform", tags = "6, 7")]
     pub world_transform: Option<create_prim_request::WorldTransform>,
+    /// Defaults authored atomically with creation, overriding schema defaults.
+    /// Transform attributes must use `world_transform` instead. Unless supplied,
+    /// the server computes extent from the final built-in prim dimensions.
+    /// A failed attribute rejects the entire create with `invalid_attribute`.
+    #[prost(message, repeated, tag = "8")]
+    pub attributes: Vec<PrimAttribute>,
 }
 
 pub mod create_prim_request {
@@ -293,6 +299,10 @@ pub struct CreatePrimBroadcast {
     /// conversion) under the current contract.
     #[prost(oneof = "create_prim_broadcast::WorldTransform", tags = "12, 13")]
     pub world_transform: Option<create_prim_broadcast::WorldTransform>,
+    /// Authored request attributes followed by the server-computed extent.
+    /// Join snapshots send these in a separate attribute broadcast instead.
+    #[prost(message, repeated, tag = "14")]
+    pub attributes: Vec<PrimAttribute>,
 }
 
 pub mod create_prim_broadcast {
@@ -309,7 +319,7 @@ pub mod create_prim_broadcast {
 
 /// Client → server: ask the server to change the active state of an existing
 /// prim. `active == false` is a *soft delete*: the server authors `active=false`
-/// into the root layer, which prunes the prim and its subtree from the
+/// into the session layer, which prunes the prim and its subtree from the
 /// composed stage (and so from imaging); `active == true` undoes that. USD
 /// composition is strictly additive at the prim level, so deactivation is the
 /// only composition-safe way to "remove" a prim a weaker layer defines. The
@@ -353,17 +363,37 @@ pub struct Handshake {
     pub usd_path: String,
     #[prost(string, tag = "4")]
     pub usd_uri: String,
+    /// Embedded profile metadata; empty for legacy sessions.
+    #[prost(string, tag = "5")]
+    pub mode: String,
+    #[prost(string, tag = "6")]
+    pub profile: String,
+    #[prost(string, tag = "7")]
+    pub membership_id: String,
+    #[prost(string, tag = "8")]
+    pub epoch: String,
+    #[prost(string, tag = "9")]
+    pub base_revision: String,
+    #[prost(string, repeated, tag = "10")]
+    pub features: Vec<String>,
 }
 
 /// Terminal marker of a snapshot: the server sends one `TransformBroadcast`
-/// per prim with authored session-layer overrides (plus the creation and
-/// `active=false` frames of prims the session created or deleted), then a
+/// per prim with authored session-layer overrides (plus creation, API-schema,
+/// attribute and active frames of prims the session edited), then a
 /// single `SnapshotComplete` so the client knows it has the full current
 /// state. A snapshot is sent when a client joins, and when it asks for one
 /// with [`SnapshotRequest`]; `BaseMessage.request_id` of the `SnapshotComplete`
 /// then echoes the request's, and is `0` after a join.
-#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
-pub struct SnapshotComplete {}
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct SnapshotComplete {
+    #[prost(string, tag = "1")]
+    pub epoch: String,
+    #[prost(string, tag = "2")]
+    pub base_revision: String,
+    #[prost(uint64, tag = "3")]
+    pub durable_seq: u64,
+}
 
 /// Client → server: "send me a snapshot of the session's current state now",
 /// for example after rebuilding the stage on [`LayerReloaded`]. The client
@@ -373,6 +403,17 @@ pub struct SnapshotComplete {}
 /// answered with a not-ok [`Ack`] instead. Mirrors `idtxcore.SnapshotRequest`.
 #[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
 pub struct SnapshotRequest {}
+
+/// Historical mutation evidence, not new scene edits. The enclosing sequence
+/// is current; canonical frames retain their original applied sequences and
+/// must not be reapplied to the scene.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct MutationReceipt {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub canonical_frames: Vec<Vec<u8>>,
+    #[prost(string, tag = "2")]
+    pub status: String,
+}
 
 /// Server → client: a file the session's stage uses (its root file, or one of
 /// its sublayers, references or payloads) changed on the server — through a
@@ -481,13 +522,100 @@ pub struct SetPrimAttributesAck {
     pub failed: Vec<AttributeError>,
 }
 
+// ─── api_schema.proto ─────────────────────────────────────────────────────────
+
+/// The six USD SdfTokenListOp buckets, including legacy add/order buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ApiSchemaListOpType {
+    Unspecified = 0,
+    Explicit = 1,
+    Added = 2,
+    Prepended = 3,
+    Appended = 4,
+    Deleted = 5,
+    Ordered = 6,
+}
+
+/// Replaces one apiSchemas bucket, retaining other buckets in the same mode.
+/// Switching explicit/non-explicit modes clears the previous mode. An empty
+/// schema list clears the bucket; explicit-empty blocks weaker assignments.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApiSchemaListOperation {
+    #[prost(enumeration = "ApiSchemaListOpType", tag = "1")]
+    pub r#type: i32,
+    #[prost(string, repeated, tag = "2")]
+    pub schemas: Vec<String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetPrimApiSchemasRequest {
+    #[prost(string, tag = "1")]
+    pub session_id: String,
+    #[prost(string, tag = "2")]
+    pub prim_path: String,
+    #[prost(message, repeated, tag = "3")]
+    pub operations: Vec<ApiSchemaListOperation>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetPrimApiSchemasBroadcast {
+    #[prost(string, tag = "1")]
+    pub prim_path: String,
+    #[prost(message, repeated, tag = "2")]
+    pub operations: Vec<ApiSchemaListOperation>,
+    /// Snapshot replay: reset to an empty, non-explicit list op first.
+    #[prost(bool, tag = "3")]
+    pub replace: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ApiSchemaFailureReason {
+    Unspecified = 0,
+    PrimNotFound = 1,
+    PrimNotEditable = 2,
+    InvalidName = 3,
+    UnknownSchema = 4,
+    NotAppliedSchema = 5,
+    InvalidInstance = 6,
+    CannotApply = 7,
+    InvalidOperation = 8,
+    NotAuthorable = 9,
+    QueueFull = 10,
+    SessionClosing = 11,
+    RequestTooLarge = 12,
+    DuplicateSchema = 13,
+    PermissionDenied = 14,
+    ContentPolicy = 15,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApiSchemaError {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(enumeration = "ApiSchemaFailureReason", tag = "2")]
+    pub reason: i32,
+    #[prost(string, tag = "3")]
+    pub detail: String,
+    #[prost(uint32, tag = "4")]
+    pub operation_index: u32,
+    #[prost(uint32, optional, tag = "5")]
+    pub schema_index: Option<u32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetPrimApiSchemasAck {
+    #[prost(string, tag = "1")]
+    pub prim_path: String,
+    #[prost(message, repeated, tag = "2")]
+    pub failed: Vec<ApiSchemaError>,
+}
+
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BaseMessage {
     #[prost(string, optional, tag = "1")]
     pub session_id: Option<String>,
     #[prost(
         oneof = "base_message::Payload",
-        tags = "2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18"
+        tags = "2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 23, 24"
     )]
     pub payload: Option<base_message::Payload>,
     /// Client-chosen per-update id, echoed back on the matching `Ack`. On a
@@ -498,6 +626,11 @@ pub struct BaseMessage {
     /// On inbound state-reflecting messages: the `server_seq` of that state.
     #[prost(uint64, tag = "9")]
     pub server_seq: u64,
+    /// Server-assigned membership identity, never trusted on client input.
+    #[prost(string, tag = "19")]
+    pub origin_membership_id: String,
+    #[prost(string, tag = "20")]
+    pub epoch: String,
 }
 
 pub mod base_message {
@@ -533,6 +666,14 @@ pub mod base_message {
         SetPrimAttributesBroadcast(super::SetPrimAttributesBroadcast),
         #[prost(message, tag = "18")]
         SetPrimAttributesAck(super::SetPrimAttributesAck),
+        #[prost(message, tag = "21")]
+        MutationReceipt(super::MutationReceipt),
+        #[prost(message, tag = "22")]
+        SetPrimApiSchemas(super::SetPrimApiSchemasRequest),
+        #[prost(message, tag = "23")]
+        SetPrimApiSchemasBroadcast(super::SetPrimApiSchemasBroadcast),
+        #[prost(message, tag = "24")]
+        SetPrimApiSchemasAck(super::SetPrimApiSchemasAck),
     }
 }
 
@@ -572,6 +713,7 @@ mod tests {
             payload: Some(base_message::Payload::XformUpdate(update)),
             request_id: 42,
             server_seq: 7,
+            ..Default::default()
         };
 
         let mut buf = Vec::new();
@@ -597,9 +739,11 @@ mod tests {
                 session_layer: "layer".into(),
                 usd_path: "/path/to.usda".into(),
                 usd_uri: "http://server/to.usda".into(),
+                ..Default::default()
             })),
             request_id: 0,
             server_seq: 0,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -622,6 +766,7 @@ mod tests {
             })),
             request_id: 99,
             server_seq: 12,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -639,9 +784,12 @@ mod tests {
     fn encode_decode_snapshot_complete() {
         let msg = BaseMessage {
             session_id: Some("sid".into()),
-            payload: Some(base_message::Payload::SnapshotComplete(SnapshotComplete {})),
+            payload: Some(base_message::Payload::SnapshotComplete(
+                SnapshotComplete::default(),
+            )),
             request_id: 0,
             server_seq: 55,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -663,6 +811,7 @@ mod tests {
             })),
             request_id: 0,
             server_seq: 42,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -684,6 +833,7 @@ mod tests {
             payload: Some(base_message::Payload::SnapshotRequest(SnapshotRequest {})),
             request_id: 7,
             server_seq: 0,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -706,9 +856,11 @@ mod tests {
                 ref_type: None,
                 reference_path: None,
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: 17,
             server_seq: 4,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -738,9 +890,11 @@ mod tests {
                 ref_type: None,
                 reference_path: None,
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: 0,
             server_seq: 9,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -767,6 +921,7 @@ mod tests {
             })),
             request_id: 23,
             server_seq: 8,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -780,7 +935,8 @@ mod tests {
     }
 
     #[test]
-    fn encode_decode_set_prim_active_broadcast() {        let msg = BaseMessage {
+    fn encode_decode_set_prim_active_broadcast() {
+        let msg = BaseMessage {
             session_id: Some("sess1".into()),
             payload: Some(base_message::Payload::SetPrimActiveBroadcast(
                 SetPrimActiveBroadcast {
@@ -790,6 +946,7 @@ mod tests {
             )),
             request_id: 0,
             server_seq: 11,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -847,9 +1004,11 @@ mod tests {
                 ref_type: None,
                 reference_path: None,
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: 0,
             server_seq: 10,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -876,9 +1035,11 @@ mod tests {
                 ref_type: Some(PrimRefType::Payload as i32),
                 reference_path: Some("../assets/car.usda".into()),
                 world_transform: None,
+                attributes: Vec::new(),
             })),
             request_id: 31,
             server_seq: 2,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -891,7 +1052,7 @@ mod tests {
         assert_eq!(req.reference_path.as_deref(), Some("../assets/car.usda"));
         assert!(
             req.world_transform.is_none(),
-            "idtx-studio never sets a transform on outbound creates"
+            "an unset creation transform must stay absent"
         );
     }
 
@@ -915,9 +1076,11 @@ mod tests {
                 world_transform: Some(create_prim_broadcast::WorldTransform::Matrix(
                     wire_from_usd(identity()),
                 )),
+                attributes: Vec::new(),
             })),
             request_id: 0,
             server_seq: 9,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();
@@ -950,9 +1113,11 @@ mod tests {
                 world_transform: Some(create_prim_request::WorldTransform::Matrix(wire_from_usd(
                     identity(),
                 ))),
+                attributes: Vec::new(),
             })),
             request_id: 5,
             server_seq: 1,
+            ..Default::default()
         };
         let mut buf = Vec::new();
         msg.encode(&mut buf).unwrap();

@@ -1,6 +1,7 @@
 //! Behavior-driven embedded collaboration. HTTP and base preparation run on
 //! bounded workers; ordered edits update a private retained payload replica.
 use crate::{PlayState, StudioSession};
+use crate::xr_controller_prefab::{PAWN_CAPSULE_HEIGHT_M, PAWN_CAPSULE_RADIUS_M, PAWN_EYE_HEIGHT_M};
 use idtx_behavior::{
     abi::ErrorCode,
     multiplayer::{MultiplayerOp, MultiplayerRequest},
@@ -13,7 +14,7 @@ use idtx_collab::{
     },
     session::SessionMode,
 };
-use idtx_usd::{StageService, StructuralCommand, SyncAttribute, SyncAttributeValue};
+use idtx_usd::{EditTarget, PropertyValue, StageService, StructuralCommand, SyncAttribute, SyncAttributeValue};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -27,6 +28,16 @@ use std::{
 #[cfg(test)]
 #[path = "multiplayer/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "multiplayer/transform_tests.rs"]
+mod transform_tests;
+#[cfg(test)]
+#[path = "multiplayer/asset_tests.rs"]
+mod asset_tests;
+
+#[path = "multiplayer/presence.rs"]
+mod presence;
+use presence::{PosePublisher, PoseReply};
 
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
@@ -74,6 +85,8 @@ struct Domain {
     core: MultiplayerClient,
     membership: Membership,
     replica: StageService,
+    source_identifier: String,
+    preparation: Option<crate::collab_prepare::Preparation>,
     socket: CollabClient,
     mount: String,
     ready_ticket: Option<u64>,
@@ -84,7 +97,8 @@ struct Domain {
     incarnation: Option<u64>,
     generation: u64,
     sequence: u64,
-    last_pose: Instant,
+    pose_publisher: PosePublisher,
+    presence_error: Option<String>,
     peers: BTreeMap<String, Value>,
     avatars: BTreeMap<String, String>,
     avatars_enabled: bool,
@@ -152,7 +166,8 @@ impl StudioSession {
                         self,
                         ticket,
                         Ok(
-                            json!({"state":"ready","session_id":domain.membership.session_id,"mode":domain.membership.mode,"mount_path":domain.mount}),
+                             json!({"state":"ready","session_id":domain.membership.session_id,"mode":domain.membership.mode,"mount_path":domain.mount,
+                                 "meters_per_unit":domain.replica.metadata().meters_per_unit,"up_axis":domain.replica.metadata().up_axis}),
                         ),
                     );
                     domain.ready_ticket = None;
@@ -339,6 +354,8 @@ impl MultiplayerService {
         }
         match &request.op {
             MultiplayerOp::SceneSpawn { .. }
+            | MultiplayerOp::ScenePayload { .. }
+            | MultiplayerOp::SceneApplyApi { .. }
             | MultiplayerOp::SceneTransform { .. }
             | MultiplayerOp::SceneActive { .. } => return self.scene_edit(session, request),
             MultiplayerOp::Reconnect => {
@@ -452,6 +469,8 @@ impl MultiplayerService {
                     .ok_or("Core presence descriptor has not arrived")?;
                 domain.generation += 1;
                 domain.sequence = 0;
+                domain.pose_publisher = PosePublisher::default();
+                domain.presence_error = None;
                 if !domain.socket.send_presence(json!({"type":"presence.activate","request_id":ticket,"generation":domain.generation,"incarnation":incarnation})) { return Err("presence activation was not admitted".into()); }
                 domain.player = Some(entity);
                 domain.presence_ready = false;
@@ -462,6 +481,8 @@ impl MultiplayerService {
                 if let Some(domain) = self.domain.as_mut() {
                     domain.player = None;
                     domain.presence_ready = false;
+                    domain.pose_publisher = PosePublisher::default();
+                    domain.presence_error = None;
                     domain.socket.send_presence(json!({"type":"presence.inactivate","incarnation":domain.incarnation,"generation":domain.generation}));
                 }
                 finish(session, ticket, Ok(json!({"state":"inactive"})));
@@ -473,7 +494,16 @@ impl MultiplayerService {
                     session,
                     ticket,
                     Ok(
-                        json!({"participants":domain.peers.values().collect::<Vec<_>>(),"connected":domain.socket.is_connected(),"message":domain.error}),
+                        json!({"participants":domain.peers.values().collect::<Vec<_>>(),
+                            "connected":domain.socket.is_connected(),
+                            "ready":domain.ready_ticket.is_none() && domain.socket.is_synced() && domain.error.is_none(),
+                            "message":domain.error,
+                            "presence":{
+                                "state":if domain.presence_error.is_some() { "failed" }
+                                    else if domain.presence_ticket.is_some() { "activating" }
+                                    else if domain.presence_ready { domain.pose_publisher.state() } else { "inactive" },
+                                "message":domain.presence_error.as_deref().or_else(|| domain.pose_publisher.message())
+                            }}),
                     ),
                 );
                 return Ok(());
@@ -674,14 +704,16 @@ fn control(
                         &session_id,
                         policy,
                     )?;
-                    Ok((replica, socket))
+                    Ok((replica, socket, base.metadata().root_identifier.clone()))
                 })();
                 match prepared {
-                    Ok((replica, socket)) => {
+                    Ok((replica, socket, source_identifier)) => {
                         return Ok(Reply::Joined(Box::new(Domain {
                             core,
                             membership,
                             replica,
+                            source_identifier,
+                            preparation: None,
                             socket,
                             mount: mount_path,
                             ready_ticket: None,
@@ -692,7 +724,8 @@ fn control(
                             incarnation: None,
                             generation: 0,
                             sequence: 0,
-                            last_pose: Instant::now(),
+                            pose_publisher: PosePublisher::default(),
+                            presence_error: None,
                             peers: BTreeMap::new(),
                             avatars: BTreeMap::new(),
                             avatars_enabled: true,
@@ -722,8 +755,9 @@ impl MultiplayerService {
         request: MultiplayerRequest,
     ) -> Result<(), String> {
         let (bits, spawn) = match &request.op {
-            MultiplayerOp::SceneSpawn { parent, .. } => (*parent, true),
+            MultiplayerOp::SceneSpawn { parent, .. } | MultiplayerOp::ScenePayload { parent, .. } => (*parent, true),
             MultiplayerOp::SceneTransform { target, .. }
+            | MultiplayerOp::SceneApplyApi { target, .. }
             | MultiplayerOp::SceneActive { target, .. } => (*target, false),
             _ => return Err("not a scene edit".into()),
         };
@@ -766,6 +800,18 @@ impl MultiplayerService {
             }
             let operation = match request.op {
                 MultiplayerOp::SceneSpawn { type_name, transform, .. } => domain.socket.send_create_prim_tracked(&remote, &type_name, Some(RemoteWorldTransform::Matrix(transform.map(f64::from)))),
+                MultiplayerOp::ScenePayload { asset, transform, .. } => domain.socket.send_create_reference_tracked(&remote, &asset, true,
+                    RemoteWorldTransform::Matrix(transform.map(f64::from))),
+                MultiplayerOp::SceneApplyApi { schema, .. } => {
+                    let buckets = domain.replica.api_schema_operations(&remote).map_err(|e| e.to_string())?;
+                    use idtx_collab::proto::ApiSchemaListOpType;
+                    let kind = if buckets.iter().any(|(kind, _)| *kind == ApiSchemaListOpType::Explicit as u32) {
+                        ApiSchemaListOpType::Explicit
+                    } else { ApiSchemaListOpType::Appended };
+                    let mut schemas = buckets.into_iter().find(|(bucket, _)| *bucket == kind as u32).map_or_else(Vec::new, |(_, items)| items);
+                    if !schemas.contains(&schema) { schemas.push(schema); }
+                    domain.socket.send_api_schemas_tracked(&remote, vec![idtx_collab::proto::ApiSchemaListOperation { r#type: kind as i32, schemas }])
+                }
                 MultiplayerOp::SceneTransform { transform, .. } => domain.socket.send_transform_tracked(&remote, RemoteWorldTransform::Matrix(transform.map(f64::from))),
                 MultiplayerOp::SceneActive { active, .. } => domain.socket.send_set_prim_active_tracked(&remote, active),
                 _ => None,
@@ -822,9 +868,37 @@ impl Domain {
             if start.elapsed() >= Duration::from_millis(2) {
                 break;
             }
-            let Some(edit) = self.socket.next_inbound() else {
+            let Some(mut edit) = self.socket.next_inbound() else {
                 break;
             };
+            // Resolve against the original Core stage, never the anonymous
+            // private replica. Keep the prepared USD alive until its arc is owned
+            // by the replica; preserve ordered application while loading.
+            let _prepared = if let RemoteEditKind::CreateReference { reference_path, .. } = &mut edit.kind {
+                let resolved = match crate::collab_prepare::resolve_reference(&self.source_identifier, reference_path) {
+                    Ok(path) => path,
+                    Err(error) => { self.error = Some(error.to_string()); self.socket.fail_inbound(); break; }
+                };
+                if self.preparation.as_ref().is_none_or(|job| job.path != resolved) {
+                    match crate::collab_prepare::Preparation::start(&self.source_identifier, &resolved) {
+                        Ok(job) => self.preparation = Some(job),
+                        Err(error) => { self.error = Some(error.to_string()); self.socket.fail_inbound(); }
+                    }
+                    break;
+                }
+                let Some(result) = self.preparation.as_ref().and_then(|job| job.poll()) else { break; };
+                self.preparation = None;
+                match result {
+                    Ok(stage) => {
+                        let prim = resolved.split_once('<').map_or("", |(_, prim)| prim.trim_end_matches('>'));
+                        if let Err(error) = stage.validate_embedded_asset(prim) {
+                            self.error = Some(error.to_string()); self.socket.fail_inbound(); break;
+                        }
+                        *reference_path = resolved; Some(stage)
+                    }
+                    Err(error) => { self.error = Some(error.to_string()); self.socket.fail_inbound(); break; }
+                }
+            } else { None };
             match apply(&mut self.replica, &edit.prim_path, &edit.kind) {
                 Ok(()) => {
                     self.socket.acknowledge_inbound(&edit);
@@ -900,33 +974,7 @@ impl Domain {
                     }
                 }
                 "presence.pose" => self.remember_peer(event),
-                "presence.result" => {
-                    let accepted = event.get("ok") == Some(&Value::Bool(true));
-                    if let Some((ticket, _)) = self.presence_ticket.filter(|(ticket, _)| {
-                        event.get("request_id").and_then(Value::as_u64) == Some(*ticket)
-                    }) {
-                        self.presence_ticket = None;
-                        self.presence_ready = accepted;
-                        if accepted {
-                            finish(session, ticket, Ok(json!({"state":"active"})));
-                        } else {
-                            self.player = None;
-                            finish(
-                                session,
-                                ticket,
-                                Err(format!(
-                                    "presence rejected: {}",
-                                    event.get("error").unwrap_or(&Value::Null)
-                                )),
-                            );
-                        }
-                    } else if !accepted {
-                        self.error = Some(format!(
-                            "presence rejected: {}",
-                            event.get("error").unwrap_or(&Value::Null)
-                        ));
-                    }
-                }
+                "presence.result" => self.presence_result(session, &event, Instant::now()),
                 _ => {}
             }
         }
@@ -934,6 +982,8 @@ impl Domain {
             if started.elapsed() > Duration::from_secs(10) {
                 self.presence_ticket = None;
                 self.player = None;
+                self.presence_ready = false;
+                self.presence_error = Some("Presence activation timed out; the shared scene is still joined.".into());
                 finish(session, ticket, Err("presence activation timed out".into()));
             }
         }
@@ -942,11 +992,11 @@ impl Domain {
             self.player = None;
             self.presence_ready = false;
         }
-        if self.last_pose.elapsed() >= Duration::from_millis(100)
-            && self.socket.is_synced()
+        if self.socket.is_synced()
             && self.presence_ready
+            && self.pose_publisher.ready(Instant::now())
         {
-            self.last_pose = Instant::now();
+            self.pose_publisher.defer(Instant::now());
             if let Some(player) = self.player {
                 let local = session
                     .hydrator
@@ -962,14 +1012,18 @@ impl Domain {
                         || !position.is_finite()
                     {
                         self.player = None;
-                        self.error = Some("invalid presence coordinate frame".into());
+                        self.presence_ready = false;
+                        self.presence_error = Some("Invalid presence coordinate frame.".into());
                         continue_presence_cleanup(self, session);
                         return;
                     }
                     self.sequence += 1;
                     // Current Core names the desktop presentation pose head.
                     // It is transient presence and never a scene mutation.
-                    self.socket.send_presence(json!({"type":"presence.pose","incarnation":self.incarnation,"generation":self.generation,"sequence":self.sequence,"frame":"collaboration_root","nodes":{"head":{"position":position.to_array(),"rotation":rotation.normalize().to_array()}}}));
+                    let request_id = PosePublisher::request_id(self.generation, self.sequence);
+                    if self.socket.send_presence(json!({"type":"presence.pose","request_id":request_id,"incarnation":self.incarnation,"generation":self.generation,"sequence":self.sequence,"frame":"collaboration_root","nodes":{"head":{"position":position.to_array(),"rotation":rotation.normalize().to_array()}}})) {
+                        self.pose_publisher.sent(request_id, self.sequence, Instant::now());
+                    }
                 }
             }
         }
@@ -995,6 +1049,15 @@ impl Domain {
         if !self.avatars_enabled {
             return;
         }
+        // Peer bodies use the local workspace's units/up axis. Only the head
+        // position passes through the shared mount's coordinate conversion.
+        let metadata = session.service.metadata();
+        let units_per_metre = if metadata.meters_per_unit.is_finite() && metadata.meters_per_unit > 0.0 {
+            (1.0 / metadata.meters_per_unit) as f32
+        } else { 1.0 };
+        let (axis, up) = if metadata.up_axis == "Z" {
+            ("Z", glam::Vec3::Z)
+        } else { ("Y", glam::Vec3::Y) };
         for (id, peer) in &self.peers {
             let Some(node) = peer.pointer("/nodes/head") else {
                 continue;
@@ -1002,7 +1065,7 @@ impl Domain {
             let Some(position) = vector::<3>(node.get("position")) else {
                 continue;
             };
-            let Some(rotation) = vector::<4>(node.get("rotation")) else {
+            let Some(_) = vector::<4>(node.get("rotation")) else {
                 continue;
             };
             let path = self.avatars.entry(id.clone()).or_insert_with(|| {
@@ -1014,7 +1077,16 @@ impl Domain {
                 )
             });
             if session.service.prim_at_path(path).is_none() {
-                let _ = session.service.define_session_prim(path, "Sphere");
+                let Ok(prim) = session.service.define_session_prim(path, "Capsule") else {
+                    continue;
+                };
+                for (name, value) in [
+                    ("axis", PropertyValue::Token(axis.into())),
+                    ("height", PropertyValue::F64(PAWN_CAPSULE_HEIGHT_M - 2.0 * PAWN_CAPSULE_RADIUS_M)),
+                    ("radius", PropertyValue::F64(PAWN_CAPSULE_RADIUS_M)),
+                ] {
+                    let _ = session.service.author_targeted_property(prim, name, &value, &EditTarget::Session);
+                }
                 session
                     .hydrator
                     .world_mut()
@@ -1026,16 +1098,43 @@ impl Domain {
                     .protect(path);
             }
             if let Some(mount) = mount_matrix(&mut session.service, &self.mount) {
-                let local = glam::Mat4::from_scale_rotation_translation(
-                    glam::Vec3::splat(0.25),
-                    glam::Quat::from_array(rotation).normalize(),
-                    glam::Vec3::from_array(position),
-                );
-                let matrix = (mount * local).to_cols_array().map(f64::from);
+                // Match the stock player body's eye-to-centre offset. A capsule
+                // is rotationally symmetric and stays upright during head tilt.
+                let head = mount.transform_point3(glam::Vec3::from_array(position));
+                let centre = head + up * ((PAWN_CAPSULE_HEIGHT_M / 2.0 - PAWN_EYE_HEIGHT_M) as f32 * units_per_metre);
+                let matrix = glam::Mat4::from_scale_rotation_translation(
+                    glam::Vec3::splat(units_per_metre),
+                    glam::Quat::IDENTITY,
+                    centre,
+                ).to_cols_array().map(f64::from);
                 let _ = session.service.author_session_transform(path, matrix);
             }
         }
     }
+    fn presence_result(&mut self, session: &mut StudioSession, event: &Value, now: Instant) {
+        let accepted = event.get("ok") == Some(&Value::Bool(true));
+        if let Some((ticket, _)) = self.presence_ticket.filter(|(ticket, _)| {
+            event.get("request_id").and_then(Value::as_u64) == Some(*ticket)
+        }) {
+            self.presence_ticket = None;
+            self.presence_ready = accepted;
+            if accepted {
+                finish(session, ticket, Ok(json!({"state":"active"})));
+            } else {
+                self.player = None;
+                let message = format!("presence rejected: {}", event.get("error").and_then(Value::as_str).unwrap_or("unknown_error"));
+                self.presence_error = Some(message.clone());
+                finish(session, ticket, Err(message));
+            }
+        } else if let PoseReply::Rejected(error) = self.pose_publisher.reply(event, now) {
+            // Presence and authoritative scene replication have independent
+            // failure domains. A dropped transient pose never poisons edits.
+            self.presence_error = Some(format!("Presence unavailable: {error}"));
+            self.player = None;
+            self.presence_ready = false;
+        }
+    }
+
     fn remember_peer(&mut self, peer: Value) {
         if let Some(id) = peer.get("participant_id").and_then(Value::as_str) {
             if id != self.membership.membership_id
@@ -1091,7 +1190,7 @@ fn apply(stage: &mut StageService, path: &str, kind: &RemoteEditKind) -> Result<
     if !path.is_empty() && path != "/World" && !path.starts_with("/World/") {
         return Err("Core operation escaped the negotiated collaboration root".into());
     }
-    let before = if matches!(kind, RemoteEditKind::CreatePrim { .. }) {
+    let before = if matches!(kind, RemoteEditKind::CreatePrim { .. } | RemoteEditKind::CreateReference { .. }) {
         Some(
             stage
                 .root_prim_text(path)
@@ -1110,25 +1209,13 @@ fn apply(stage: &mut StageService, path: &str, kind: &RemoteEditKind) -> Result<
                 return Err("base changed: leave and rejoin to prepare a fresh replica".into());
             }
             RemoteEditKind::SetAttributes { attributes } => {
-                let decoded = attributes
-                    .iter()
-                    .map(|a| {
-                        let v = a.value.as_ref().ok_or("missing attribute value")?;
-                        Ok(SyncAttribute {
-                            name: a.name.clone(),
-                            type_name: a.type_name.clone(),
-                            value: SyncAttributeValue {
-                                doubles: v.doubles.clone(),
-                                ints: v.ints.clone(),
-                                uints: v.uints.clone(),
-                                bools: v.bools.clone(),
-                                strings: v.strings.clone(),
-                                is_array: v.is_array,
-                            },
-                        })
-                    })
-                    .collect::<Result<Vec<_>, &str>>()?;
-                stage.apply_sync_attributes(path, &decoded)?;
+                apply_attributes(stage, path, attributes)?;
+            }
+            RemoteEditKind::SetApiSchemas { operations, replace } => {
+                let operations = operations.iter().map(|op|
+                    u32::try_from(op.r#type).map(|kind| (kind, op.schemas.clone())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                stage.apply_sync_api_schemas(path, &operations, *replace)?;
             }
             RemoteEditKind::Matrix(matrix) => {
                 let prim = stage.prim_at_path(path).ok_or("missing transform target")?;
@@ -1156,6 +1243,7 @@ fn apply(stage: &mut StageService, path: &str, kind: &RemoteEditKind) -> Result<
                 width,
                 length,
                 world,
+                attributes: inline_attributes,
             } => {
                 stage.reconcile_root_prim(path, type_name, "", false)?;
                 let mut attributes = Vec::new();
@@ -1190,10 +1278,13 @@ fn apply(stage: &mut StageService, path: &str, kind: &RemoteEditKind) -> Result<
                 if !attributes.is_empty() {
                     stage.apply_sync_attributes(path, &attributes)?;
                 }
+                apply_attributes(stage, path, inline_attributes)?;
                 transform(stage, path, world.as_ref())?;
             }
-            RemoteEditKind::CreateReference { .. } => {
-                return Err("live asset creation requires prepared approved assets".into());
+            RemoteEditKind::CreateReference { reference_path, as_payload, world, attributes } => {
+                stage.reconcile_root_prim(path, "", reference_path, *as_payload)?;
+                apply_attributes(stage, path, attributes)?;
+                transform(stage, path, world.as_ref())?;
             }
             RemoteEditKind::SetActive { active } => {
                 stage.apply_structural_command(&StructuralCommand::SetActive {
@@ -1217,6 +1308,32 @@ fn apply(stage: &mut StageService, path: &str, kind: &RemoteEditKind) -> Result<
     }
     result.map_err(|e| e.to_string())
 }
+
+fn apply_attributes(
+    stage: &mut StageService,
+    path: &str,
+    attributes: &[idtx_collab::proto::PrimAttribute],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if attributes.is_empty() { return Ok(()); }
+    let decoded = attributes.iter().map(|attribute| {
+        let value = attribute.value.as_ref().ok_or("missing attribute value")?;
+        Ok(SyncAttribute {
+            name: attribute.name.clone(),
+            type_name: attribute.type_name.clone(),
+            value: SyncAttributeValue {
+                doubles: value.doubles.clone(),
+                ints: value.ints.clone(),
+                uints: value.uints.clone(),
+                bools: value.bools.clone(),
+                strings: value.strings.clone(),
+                is_array: value.is_array,
+            },
+        })
+    }).collect::<Result<Vec<_>, &str>>()?;
+    stage.apply_sync_attributes(path, &decoded)?;
+    Ok(())
+}
+
 fn transform(
     stage: &mut StageService,
     path: &str,

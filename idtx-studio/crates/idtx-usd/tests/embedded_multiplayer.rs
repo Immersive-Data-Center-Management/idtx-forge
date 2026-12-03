@@ -66,6 +66,46 @@ fn private_payload_is_live_isolated_protected_and_not_saved() {
 }
 
 #[test]
+fn mount_converts_remote_centimetres_z_up_and_restores_holder_on_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fixture(dir.path(), "centimetres.usda", "#usda 1.0\n(defaultPrim = \"World\"\nmetersPerUnit = 0.01\nupAxis = \"Z\")\ndef Xform \"World\" { def Xform \"Asset\" { double3 xformOp:translate = (0,0,100)\nuniform token[] xformOpOrder = [\"xformOp:translate\"] } }\n");
+    let replica = base.private_replica().unwrap();
+    let mut workspace = fixture(dir.path(), "metres.usda", "#usda 1.0\n(defaultPrim = \"World\"\nmetersPerUnit = 1\nupAxis = \"Y\")\ndef Xform \"World\" { def Xform \"Shared\" {} }\n");
+    let placement = glam::DMat4::from_translation(glam::dvec3(2.0, 0.0, 3.0));
+    workspace.author_session_transform("/World/Shared", placement.to_cols_array()).unwrap();
+    let before = workspace.root_layer_text().unwrap();
+    for _ in 0..2 {
+        workspace.set_embedded_payload("/World/Shared", &replica.metadata().root_identifier, "/World").unwrap();
+        workspace.project_topology().unwrap();
+        let asset = workspace.prim_at_path("/World/Shared/Asset").unwrap();
+        let world = glam::DMat4::from_cols_array(&workspace.get_world_transform_f64(asset).unwrap());
+        assert!(world.w_axis.truncate().abs_diff_eq(glam::dvec3(2.0, 1.0, 3.0), 1e-8));
+        assert!(world.transform_vector3(glam::DVec3::Z).abs_diff_eq(glam::DVec3::Y * 0.01, 1e-8));
+        workspace.set_embedded_payload("/World/Shared", "", "").unwrap();
+        workspace.project_topology().unwrap();
+        let holder = workspace.prim_at_path("/World/Shared").unwrap();
+        assert_eq!(workspace.get_local_transform_f64(holder).unwrap(), placement.to_cols_array());
+        assert_eq!(workspace.root_layer_text().unwrap(), before);
+    }
+}
+
+#[test]
+fn api_schema_echoes_preserve_bucket_semantics_and_explicit_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stage = fixture(dir.path(), "schemas.usda", "#usda 1.0\n(defaultPrim = \"World\")\ndef Xform \"World\" { def Xform \"Asset\" {} }\n");
+    let path = "/World/Asset";
+    let initial = vec![(3, vec!["PhysicsCollisionAPI".into()]), (4, vec!["IdtxCollisionBodyAPI".into()])];
+    stage.apply_sync_api_schemas(path, &initial, true).unwrap();
+    assert_eq!(stage.api_schema_operations(path).unwrap(), initial);
+    stage.apply_sync_api_schemas(path, &[(5, vec!["PhysicsCollisionAPI".into()])], false).unwrap();
+    assert_eq!(stage.api_schema_operations(path).unwrap().len(), 3);
+    stage.apply_sync_api_schemas(path, &[(1, vec![])], true).unwrap();
+    assert_eq!(stage.api_schema_operations(path).unwrap(), vec![(1, vec![])]);
+    stage.apply_sync_api_schemas(path, &[(4, vec!["IdtxCollisionBodyAPI".into()])], false).unwrap();
+    assert_eq!(stage.api_schema_operations(path).unwrap(), vec![(4, vec!["IdtxCollisionBodyAPI".into()])]);
+}
+
+#[test]
 fn remote_executables_and_nonempty_holders_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let base = fixture(

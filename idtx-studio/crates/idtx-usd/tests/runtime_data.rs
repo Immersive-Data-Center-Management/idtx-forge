@@ -104,6 +104,37 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn payload_spawn_authors_a_payload_and_supports_unload_reload_and_rollback() {
+    let mut fixture = Fixture::open();
+    let root_before = fixture.stage.root_layer_text().unwrap();
+    let template = fixture.dir.join("template.usda");
+    fixture.stage.spawn_session_asset("/World/A/Asset", template.to_str().unwrap(), "/Template",
+        glam::DMat4::IDENTITY.to_cols_array(), "{}", &[], true).unwrap();
+    fixture.project();
+    let session = fixture.stage.session_layer_text().unwrap();
+    assert!(session.contains("prepend payload ="), "{session}");
+    assert!(!session.contains("references ="), "{session}");
+    assert!(session.contains(template.to_str().unwrap()));
+    assert!(fixture.stage.prim_at_path("/World/A/Asset/Field").is_some());
+    let asset = fixture.stage.prim_at_path("/World/A/Asset").unwrap();
+    fixture.stage.set_payload_loaded(asset, false).unwrap();
+    fixture.project();
+    assert!(fixture.stage.prim_at_path("/World/A/Asset/Field").is_none());
+    let asset = fixture.stage.prim_at_path("/World/A/Asset").unwrap();
+    fixture.stage.set_payload_loaded(asset, true).unwrap();
+    fixture.project();
+    assert!(fixture.stage.prim_at_path("/World/A/Asset/Field").is_some());
+    let before = fixture.stage.session_layer_text().unwrap();
+    assert!(fixture.stage.spawn_session_asset("/World/B/Bad", template.to_str().unwrap(), "/Missing",
+        glam::DMat4::IDENTITY.to_cols_array(), "{}", &[], true).is_err());
+    assert_eq!(fixture.stage.session_layer_text().unwrap(), before);
+    assert_eq!(fixture.stage.root_layer_text().unwrap(), root_before);
+    fixture.stage.erase_session_prim("/World/A/Asset").unwrap();
+    fixture.project();
+    assert!(fixture.stage.prim_at_path("/World/A/Asset").is_none());
+}
+
+#[test]
 fn authored_metadata_counts_references_merges_overrides_and_preserves_arrays() {
     let fixture = Fixture::open();
     let a = fixture.stage.prim_at_path("/World/A").unwrap();
@@ -301,19 +332,14 @@ def Xform "Template" {
 "#,
     )
     .unwrap();
-    assert!(
-        fixture
-            .stage
-            .spawn_session_reference(
-                "/World/B/Panel",
-                invalid_template.to_str().unwrap(),
-                "/Template",
-                glam::DMat4::IDENTITY.to_cols_array(),
-                "{}",
-                &[]
-            )
-            .is_err()
-    );
+    for as_payload in [false, true] {
+        let session_before = fixture.stage.session_layer_text().unwrap();
+        assert!(fixture.stage.spawn_session_asset(
+            "/World/B/Panel", invalid_template.to_str().unwrap(), "/Template",
+            glam::DMat4::IDENTITY.to_cols_array(), "{}", &[], as_payload,
+        ).is_err());
+        assert_eq!(fixture.stage.session_layer_text().unwrap(), session_before);
+    }
     let batch = fixture.stage.drain_changes().unwrap().unwrap();
     assert!(
         batch

@@ -164,24 +164,38 @@ fn record_udim_and_time(
     }
 }
 
-/// Y-axis-oriented tessellation for a `UsdGeom` cylinder / cone / capsule.
+/// Tessellate in USD prim-local space, including the authored geometry axis.
+/// Keeping this correction in the vertices makes transform-only patches and
+/// full redraws use the same `stage_basis * world` matrix. A matrix-only axis
+/// correction was lost on movement, then reappeared when unrelated UI visibility
+/// forced a full extraction (turning moved cones/cylinders by 90 degrees).
 fn tessellate_ext_gprim(comp: &ExtendedGprimComp) -> GpuMeshDesc {
-    match comp.kind {
+    let mut mesh = match comp.kind {
         ExtendedGprimKind::Cylinder => tessellate_cylinder(comp.radius, comp.height * 0.5, 32),
         ExtendedGprimKind::Cone => tessellate_cone(comp.radius, comp.height * 0.5, 32),
         // USD capsule height = midsection only; pass directly.
         ExtendedGprimKind::Capsule => tessellate_capsule(comp.radius, comp.height, 32, 8),
+    };
+    if comp.axis != GprimAxis::Y {
+        // Exact right-handed quarter turns: +Y -> +X or +Z. These tessellators
+        // have no authored tangents; preserve their UVs and triangle winding.
+        for vector in mesh.positions.iter_mut().chain(&mut mesh.normals) {
+            let [x, y, z] = *vector;
+            *vector = match comp.axis {
+                GprimAxis::X => [y, -x, z],
+                GprimAxis::Z => [x, -z, y],
+                GprimAxis::Y => unreachable!(),
+            };
+        }
+        mesh.local_aabb = crate::mesh::aabb_of_positions(&mesh.positions);
+        // Axis is now vertex data, so include it in the content-stable cache key.
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        mesh.serial.hash(&mut hasher);
+        comp.axis.hash(&mut hasher);
+        mesh.serial = hasher.finish();
     }
-}
-
-/// Pre-rotation mapping the Y-oriented gprim tessellation onto the USD `axis`
-/// (tessellated +Y → +X via `Rz(-π/2)`, → +Z via `Rx(+π/2)`).
-fn ext_gprim_axis_rot(axis: GprimAxis) -> Mat4 {
-    match axis {
-        GprimAxis::Y => Mat4::IDENTITY,
-        GprimAxis::X => Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_2),
-        GprimAxis::Z => Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
-    }
+    mesh
 }
 
 /// Emit one or more [`RenderInstancedBatch`]es for a single prototype mesh of a
@@ -858,14 +872,7 @@ impl RenderWorldSnapshot {
         }
 
         // ── Extended gprims (Cylinder / Cone / Capsule) ───────────────────
-        // All tessellations are Y-axis oriented by default.  The USD `axis`
-        // attribute is baked into the world matrix as a pre-rotation so the
-        // normal matrix stays correct for any world transform.
-        //
-        // Rotation mapping  (tessellated Y-axis → USD axis):
-        //   Y → identity
-        //   X → Rz(-π/2)  maps +Y → +X
-        //   Z → Rx(+π/2)  maps +Y → +Z
+        // Geometry already includes the USD axis, just like the plane path.
         let mut ext_query = world.query::<(
             &PrimNode,
             &ExtendedGprimComp,
@@ -882,8 +889,7 @@ impl RenderWorldSnapshot {
                 continue;
             }
 
-            let axis_rot = ext_gprim_axis_rot(comp.axis);
-            let world_matrix = stage_basis * xform.matrix * axis_rot;
+            let world_matrix = stage_basis * xform.matrix;
 
             let mut gpu_mesh = tessellate_ext_gprim(comp);
             gpu_mesh.prim_path.clone_from(&node.path);
@@ -912,7 +918,7 @@ impl RenderWorldSnapshot {
         // ── Planes ────────────────────────────────────────────────────────
         // UsdGeomPlane: finite double-sided rectangle. The axis / width / length
         // mapping is baked into the quad geometry by `tessellate_plane`, so the
-        // world matrix needs no axis pre-rotation (unlike the extended gprims).
+        // world matrix needs no axis pre-rotation.
         let mut plane_query = world.query::<(
             &PrimNode,
             &PlaneComp,
@@ -1156,11 +1162,10 @@ impl RenderWorldSnapshot {
         // Unlike Meshes (queried via `all_mesh_entities` / `MeshComp`), gprims carry
         // an implicit surface, so tessellate each prototype-only gprim once here and
         // hardware-instance it below — this is what gives the plan's "Meshes + gprims"
-        // scope its gprim half. `geom_world` bakes the axis pre-rotation (identity for
-        // Cube/Sphere) so `proto_local` is computed consistently with the direct path.
+        // scope its gprim half. Geometry carries its own axis; `geom_world` is the
+        // USD world transform, consistently with the direct and matrix-patch paths.
         struct ProtoGprimInfo {
             entity: Entity,
-            axis_transform: Mat4,
             path: String,
             base_mesh: GpuMeshDesc,
             material: RenderMaterialDesc,
@@ -1185,7 +1190,6 @@ impl RenderWorldSnapshot {
                 );
                 proto_gprims.push(ProtoGprimInfo {
                     entity,
-                    axis_transform: Mat4::IDENTITY,
                     path: node.path.clone(),
                     base_mesh: m,
                     material,
@@ -1212,7 +1216,6 @@ impl RenderWorldSnapshot {
                 );
                 proto_gprims.push(ProtoGprimInfo {
                     entity,
-                    axis_transform: Mat4::IDENTITY,
                     path: node.path.clone(),
                     base_mesh: m,
                     material,
@@ -1226,7 +1229,6 @@ impl RenderWorldSnapshot {
                 if !comp.prototype_only {
                     continue;
                 }
-                let axis_rot = ext_gprim_axis_rot(comp.axis);
                 let mut m = tessellate_ext_gprim(comp);
                 m.prim_path.clone_from(&node.path);
                 m.double_sided = comp.double_sided;
@@ -1239,11 +1241,10 @@ impl RenderWorldSnapshot {
                 );
                 proto_gprims.push(ProtoGprimInfo {
                     entity,
-                    axis_transform: axis_rot,
                     path: node.path.clone(),
                     base_mesh: m,
                     material,
-                    geom_world: xform.matrix * axis_rot,
+                    geom_world: xform.matrix,
                 });
             }
         }
@@ -1265,7 +1266,6 @@ impl RenderWorldSnapshot {
                 );
                 proto_gprims.push(ProtoGprimInfo {
                     entity,
-                    axis_transform: Mat4::IDENTITY,
                     path: node.path.clone(),
                     base_mesh: m,
                     material,
@@ -1306,7 +1306,7 @@ impl RenderWorldSnapshot {
                     });
                     snapshot.point_instancer_batches.insert(index, super::PointInstancerBatch::new(
                         inst.entity, owner_path.clone(), prototype, gp.entity, proto_index as u32,
-                        ids, snapshot.serial, gp.axis_transform));
+                        ids, snapshot.serial, Mat4::IDENTITY));
                 }
             }
         }
@@ -2044,9 +2044,8 @@ impl RenderWorldSnapshot {
                 if vis.is_some_and(|v| !v.visible) {
                     continue;
                 }
-                // `axis` is itself a geometry edit; fold it into the world matrix
-                // exactly as the full extract does (the tessellation is Y-up).
-                let world_matrix = stage_basis * xform.matrix * ext_gprim_axis_rot(comp.axis);
+                // Axis changes rebuild prim-local vertices and their cache serial.
+                let world_matrix = stage_basis * xform.matrix;
                 let mut gpu_mesh = tessellate_ext_gprim(comp);
                 gpu_mesh.prim_path.clone_from(&node.path);
                 gpu_mesh.double_sided = comp.double_sided;
@@ -2381,7 +2380,7 @@ impl RenderWorldSnapshot {
                 if vis.is_some_and(|v| !v.visible || v.purpose != RenderPurpose::Default) {
                     continue;
                 }
-                let world_matrix = stage_basis * xform.matrix * ext_gprim_axis_rot(comp.axis);
+                let world_matrix = stage_basis * xform.matrix;
                 let mut gpu_mesh = tessellate_ext_gprim(comp);
                 gpu_mesh.prim_path.clone_from(&node.path);
                 gpu_mesh.double_sided = comp.double_sided;

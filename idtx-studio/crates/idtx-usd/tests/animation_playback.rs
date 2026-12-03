@@ -83,6 +83,50 @@ fn sources_are_selected_natively_and_isolated_from_other_actors_and_persistence(
 }
 
 #[test]
+fn inherited_skeleton_binding_pose_samples_match_full_projection_and_keep_rigid_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inherited.usda");
+    let actor = sample().parent().unwrap().join("actor.usda");
+    std::fs::write(&path, format!(r#"#usda 1.0
+(timeCodesPerSecond = 24)
+def Xform "Placement" {{
+    double3 xformOp:translate.timeSamples = {{0: (0,0,0), 24: (24,0,0)}}
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    token visibility.timeSamples = {{0: "inherited", 12: "invisible", 18: "inherited"}}
+    def Xform "Actor" (prepend references = @{actor}@) {{
+        custom rel idtx:animation:idle:source = []
+        over "Rig" {{
+            def Cube "Accessory" {{}}
+            def Cube "Reset" {{
+                double3 xformOp:translate = (5,0,0)
+                uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]
+            }}
+        }}
+    }}
+}}
+"#, actor = actor.display())).unwrap();
+    let mut stage = StageService::open(path).unwrap();
+    let clip = stage.animation_clips("/Placement/Actor").unwrap().remove(0);
+    assert!(clip.source.is_empty());
+    for (tc, placement_tc) in [(0.0, 0.0), (6.0, 12.0), (12.0, 18.0)] {
+        let full = stage.sample_animation_clip_with_placement(&clip, tc, placement_tc, false).unwrap();
+        let poses = stage.sample_animation_clip_with_placement(&clip, tc, placement_tc, true).unwrap();
+        assert_eq!(poses.skeleton_poses, full.skeleton_poses);
+        assert_eq!(poses.transforms, full.transforms);
+        assert_eq!(poses.visibility, full.visibility);
+        assert!(poses.meshes.is_empty() && poses.skin_bindings.is_empty() && poses.materials.is_empty());
+        let mesh = full.skin_bindings.first().unwrap();
+        let bounds = full.bounds.iter().find(|b| b.prim == mesh.prim).unwrap();
+        let deformed = mesh.skinned_bounds.unwrap();
+        assert_eq!(bounds.minimum, deformed.minimum);
+        assert_eq!(bounds.maximum, deformed.maximum);
+        assert!((bounds.local_minimum[0] - (tc / 24.0) as f32).abs() < 1e-5);
+        assert!((bounds.local_maximum[0] - (1.0 + tc / 24.0) as f32).abs() < 1e-5);
+    }
+    assert!(stage.drain_changes().unwrap().is_none());
+}
+
+#[test]
 fn endpoints_receive_native_reference_offsets() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("offset.usda");

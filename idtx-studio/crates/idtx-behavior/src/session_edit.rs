@@ -53,6 +53,8 @@ pub enum SessionEditOp {
     SpawnReference {
         ticket: u64,
         generation: u64,
+        /// Author a USD payload instead of a reference (same registered asset).
+        as_payload: bool,
         prototype_id: String,
         name: String,
         transform: Xform,
@@ -115,6 +117,9 @@ pub enum SessionEditOp {
         /// String value to author into the child's `idtx:widget:value`.
         value: String,
     },
+    /// Assign an asset to an existing panel-relative IdtxWidgetImage, in the
+    /// session layer. Resolution still uses the host's asset/network policy.
+    SetWidgetImage { name: String, image: String },
 }
 
 /// A queued session-layer edit addressed to an entity.
@@ -163,6 +168,9 @@ impl RetainedSize for SessionEditCommand {
                 type_name.capacity().saturating_add(name.capacity())
             }
             SessionEditOp::AttachHud { name, image, .. } => {
+                name.capacity().saturating_add(image.capacity())
+            }
+            SessionEditOp::SetWidgetImage { name, image } => {
                 name.capacity().saturating_add(image.capacity())
             }
             SessionEditOp::SetWidgetValue { name, value } => {

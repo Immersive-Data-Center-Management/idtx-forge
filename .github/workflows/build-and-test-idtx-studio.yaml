@@ -84,12 +84,195 @@ jobs:
         # (harmless) on Windows, which instead copies the DLLs next to binaries.
         env:
           DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
-        run: cargo test --workspace --tests -- --test-threads 1
+        run: cargo test --locked --workspace --tests -- --test-threads 1
+
+      - name: Compile remote integration targets (including ignored tests)
+        working-directory: idtx-studio
+        run: cargo test --locked -p idtx-studio-session --features authoring,remote --test collaboration --test collaboration_asset_budget --no-run
+
+      - name: Execute remote integration regressions
+        working-directory: idtx-studio
+        env:
+          DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
+        run: cargo test --locked -p idtx-studio-session --features authoring,remote --test collaboration --test collaboration_asset_budget -- --include-ignored --test-threads 1
+
+      - name: Fixture relocation lifecycle and transition regressions
+        shell: bash
+        working-directory: idtx-studio
+        env:
+          DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
+        run: |
+          cargo test -p idtx-usd --test fixture_paths -- --test-threads 1
+          cargo test -p idtx-studio-session --features physics --test physics_phase1 -- --ignored --test-threads 1
+          cargo test -p idtx-session-orchestration --features metrics -- --include-ignored --test-threads 1
+
+      - name: Build metrics runtime for package relocation regression
+        working-directory: idtx-studio
+        run: cargo build -p idtx-runtime --features metrics
+
+      - name: P1 and spawn regressions (native Wasmtime)
+        shell: bash
+        working-directory: idtx-studio
+        env:
+          DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
+        run: |
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib invalidation -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib purpose_tests -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib runtime_prototypes -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib animation_playback -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib behavior_bindings -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib exec::session_tests -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --test physics_phase1 -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-usd --features authoring --test packaging_purpose -- --test-threads 1
+          cargo test --locked -p idtx-usd --features authoring --test animation_playback -- --test-threads 1
+          cargo test --locked -p idtx-scene --test widget_precision -- --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics --lib widget_attachment_tests -- --include-ignored --test-threads 1
+
+      - name: P1 and spawn regressions (Pulley)
+        shell: bash
+        working-directory: idtx-studio
+        env:
+          DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
+        run: |
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --lib invalidation -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --lib purpose_tests -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --lib runtime_prototypes -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --lib animation_playback -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --lib behavior_bindings -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --test physics_phase1 -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-studio-session --features authoring,physics,openexec,remote,visionos,metrics,idtx-behavior/visionos --lib widget_attachment_tests -- --include-ignored --test-threads 1
+
+      - name: P2 raster, gesture, discovery and complete-payload regressions
+        shell: bash
+        working-directory: idtx-studio
+        env:
+          DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
+        run: |
+          cargo test --locked -p idtx-render --lib widget_pass -- --test-threads 1
+          cargo test --locked -p idtx-platform-xr --features gesture-recognition --lib -- --test-threads 1
+          cargo test --locked -p idtx-studio-shell --features authoring --lib project_settings -- --test-threads 1
+          cargo test --locked -p idtx-build --features cooking,usd-resolver-http --lib -- --test-threads 1
+          cargo test --locked -p idtx-behavior-build --test cache_contract -- --test-threads 1
+
+      - name: Forge maintenance and process-termination publication regressions
+        shell: bash
+        run: |
+          cmake -S idtx-forge/tests -B idtx-forge/build/pr-maintenance -DCMAKE_BUILD_TYPE=Release
+          cmake --build idtx-forge/build/pr-maintenance --config Release --parallel 3
+          ctest --test-dir idtx-forge/build/pr-maintenance -C Release --output-on-failure --verbose
+
+      - name: Behavior budgets and review tooling (native and Pulley)
+        shell: bash
+        working-directory: idtx-studio
+        run: |
+          cargo test --locked -p xtask -- --test-threads 1
+          cargo test --locked -p idtx-behavior --features net -- --include-ignored --test-threads 1
+          cargo test --locked -p idtx-behavior --features net,visionos -- --include-ignored --test-threads 1
+
+      - name: Packaged runtime relocation regression
+        working-directory: idtx-studio
+        env:
+          DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
+          IDTX_TEST_RUNTIME: ${{ github.workspace }}/idtx-studio/target/debug/idtx-runtime${{ matrix.os == 'windows-latest' && '.exe' || '' }}
+        run: cargo test -p idtx-build --test package_launch -- --ignored --test-threads 1
 
       - name: HTTP resolver confinement and relative-dependency integration
         working-directory: idtx-studio
         env:
           DYLD_LIBRARY_PATH: ${{ matrix.os == 'macos-latest' && format('{0}/lib', env.IDTX_USD_DIR) || '' }}
-        run: cargo test -p idtx-usd-resolver-http --test remote_open -- --ignored --test-threads 1
+        run: cargo test --locked -p idtx-usd-resolver-http -- --include-ignored --test-threads 1
 
-      
+      - name: PCVR target compilation
+        shell: bash
+        if: matrix.os == 'windows-latest'
+        working-directory: idtx-studio
+        run: |
+          cargo build --locked -p idtx-runtime --features pcvr,remote,openexec
+          cargo build --locked -p idtx-runtime --features pcvr,remote,openexec,metrics
+
+  remote-app-launch:
+    name: Independent remote ${{ matrix.app }} launch on ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        app: [inspector, poser, conductor, runtime]
+    env:
+      IDTX_USD_DIR: ${{ github.workspace }}/idtx-studio/thirdparty/openusd-26.11.1/install
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          lfs: true
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14'
+      - uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: idtx-studio
+          key: remote-${{ matrix.app }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: idtx-studio/thirdparty/openusd-26.11.1/install
+          key: openusd-26.11.1-${{ matrix.os }}-${{ hashFiles('idtx-studio/tools/build-scripts/openusd_config.toml') }}
+      - name: Build / reuse OpenUSD
+        working-directory: idtx-studio
+        run: python tools/build-scripts/build_openusd.py --install-dir "${{ env.IDTX_USD_DIR }}"
+      - name: Direct product launch from an unrelated working directory
+        working-directory: idtx-studio
+        run: python tools/build-scripts/check_app_launch.py ${{ matrix.app }}
+
+  headset-targets:
+    name: Actual Quest and visionOS library builds
+    runs-on: macos-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+      CARGO_BUILD_JOBS: 3
+      XROS_DEPLOYMENT_TARGET: '2.0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          lfs: true
+      - uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          targets: wasm32-unknown-unknown,aarch64-linux-android
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14'
+      - name: Install native target prerequisites
+        shell: bash
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          xcrun --sdk xros --show-sdk-path
+          if ! command -v sdkmanager >/dev/null; then brew install --cask android-commandlinetools; fi
+          python idtx-studio/tools/build-scripts/prepare_android_ci.py
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: idtx-studio
+          key: headset-targets
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: idtx-studio/thirdparty
+          key: headset-openusd-26.11.1-${{ runner.arch }}-${{ hashFiles('idtx-studio/tools/xtask/src/usd_cross.rs') }}
+      - name: Cross-build OpenUSD, TBB and MaterialX with OpenExec
+        working-directory: idtx-studio
+        run: |
+          cargo run --locked -p xtask -- build-usd-android --with-openexec
+          cargo run --locked -p xtask -- build-usd-visionos --with-openexec
+      - name: Build and link both runtime feature sets on actual targets
+        working-directory: idtx-studio
+        run: |
+          cargo run --locked -p xtask -- build-quest-runtime --with-remote --with-openexec
+          cargo run --locked -p xtask -- build-quest-runtime --with-remote --with-openexec --with-metrics
+          cargo run --locked -p xtask -- build-visionos-runtime --with-remote --with-openexec
+          cargo run --locked -p xtask -- build-visionos-runtime --with-remote --with-openexec --with-metrics

@@ -80,7 +80,7 @@ impl Wire {
         receiver.recv_timeout(Duration::from_secs(4)).unwrap()
     }
     fn synced(&self, seq: u64) {
-        self.send(vec![frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))]);
+        self.send(vec![frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))]);
         let barrier = self.next();
         assert!(!self.client().is_synced());
         assert!(self.client().acknowledge_inbound(&barrier));
@@ -97,7 +97,7 @@ impl Drop for Wire {
 }
 
 fn frame(seq: u64, payload: base_message::Payload) -> BaseMessage {
-    BaseMessage { session_id: Some("test".into()), payload: Some(payload), server_seq: seq, request_id: 0 }
+    BaseMessage { session_id: Some("test".into()), payload: Some(payload), server_seq: seq, request_id: 0, ..Default::default() }
 }
 
 fn active(seq: u64, path: &str) -> BaseMessage {
@@ -129,7 +129,7 @@ fn attribute_snapshot_applies_every_equal_and_zero_sequence_frame() {
         let wire = Wire::new();
         assert!(wire.client().send_attributes("/World/Sphere", vec![attribute("radius", 1.0)]).is_none());
         wire.send(vec![active(seq, "/World/Sphere"), attributes(seq, vec![attribute("radius", 3.0)]),
-            frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))]);
+            frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))]);
         let active = wire.next();
         assert!(wire.client().acknowledge_inbound(&active));
         let values = wire.next();
@@ -255,7 +255,7 @@ fn reconnect_preserves_evidence_without_replaying_deferred_attribute_intent() {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
-            socket.send(tungstenite::Message::Binary(frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {})).encode_to_vec().into())).unwrap();
+            socket.send(tungstenite::Message::Binary(frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default())).encode_to_vec().into())).unwrap();
             if seq == 7 {
                 let tungstenite::Message::Binary(bytes) = socket.read().unwrap() else { panic!("expected attributes") };
                 request_sent.send(BaseMessage::decode(bytes).unwrap()).unwrap();
@@ -384,7 +384,7 @@ fn reconnect_archives_failed_prefix_and_preserves_unknown_create_without_resendi
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
-            socket.send(tungstenite::Message::Binary(frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {})).encode_to_vec().into())).unwrap();
+            socket.send(tungstenite::Message::Binary(frame(seq, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default())).encode_to_vec().into())).unwrap();
             let tungstenite::Message::Binary(bytes) = socket.read().unwrap() else { panic!("expected request") };
             requests_tx.send(BaseMessage::decode(bytes).unwrap()).unwrap();
             if seq == 7 {
@@ -432,7 +432,7 @@ fn reconnect_archives_failed_prefix_and_preserves_unknown_create_without_resendi
 fn snapshot_sequence_group_is_applied_only_at_its_barrier() {
     let wire = Wire::new();
     wire.send(vec![active(7, "/World/A"), active(7, "/World/B"),
-        frame(7, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))]);
+        frame(7, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))]);
     for path in ["/World/A", "/World/B"] {
         let edit = wire.next();
         assert_eq!(edit.prim_path, path);
@@ -485,7 +485,7 @@ fn rejected_or_unknown_ack_does_not_advance_applied_revision() {
 fn failed_prefix_cannot_be_confirmed_or_hidden_by_a_snapshot() {
     let wire = Wire::new();
     wire.send(vec![active(7, "/World/Bad"),
-        frame(7, base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}))]);
+        frame(7, base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()))]);
     let failed = wire.next();
     wire.client().fail_inbound();
     assert!(!wire.client().acknowledge_inbound(&failed));
@@ -503,10 +503,10 @@ fn receiving_snapshot_complete_does_not_mark_the_stage_synced() {
         let (stream, _) = listener.accept().unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
         for payload in [
-            base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}),
+            base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()),
             base_message::Payload::SetPrimActiveBroadcast(proto::SetPrimActiveBroadcast { prim_path: "/World".into(), active: true }),
         ] {
-            let frame = BaseMessage { session_id: Some("test".into()), payload: Some(payload), server_seq: 7, request_id: 0 };
+            let frame = BaseMessage { session_id: Some("test".into()), payload: Some(payload), server_seq: 7, request_id: 0, ..Default::default() };
             socket.send(tungstenite::Message::Binary(frame.encode_to_vec().into())).unwrap();
         }
         let _ = wait.recv_timeout(Duration::from_secs(5));

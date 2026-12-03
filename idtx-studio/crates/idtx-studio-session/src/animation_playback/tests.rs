@@ -197,7 +197,7 @@ def Xform "World" {
     session.apply_playback_request(idtx_scene::PlaybackRequest::Play);
     let mut oracle = StageService::open(&path).unwrap();
     let mut serial = None;
-    let mut placement_tc = 0.0;
+    let mut placement_tc: f64 = 0.0;
     for dt in [0.25, 0.25, 0.0, 0.125] {
         placement_tc += dt * 24.0;
         session.tick_animation(dt).unwrap();
@@ -226,4 +226,225 @@ def Xform "World" {
         assert!((rendered_matrix(&session, "/World/Unowned").w_axis.x - placement_tc as f32).abs() < 1e-5);
     }
     assert_eq!(session.root_layer_snapshot().unwrap(), before);
+}
+
+#[test]
+#[ignore = "requires OpenUSD and headless GPU"]
+fn inherited_skeletal_timelines_keep_warm_snapshots_with_independent_clocks_and_placement() {
+    idtx_usd_extension::install().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skeletal-timelines.usda");
+    let actor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/animation-playback/actor.usda");
+    let mut text = String::from(r#"#usda 1.0
+(timeCodesPerSecond = 24
+ metersPerUnit = 1
+ upAxis = "Y"
+ startTimeCode = 0
+ endTimeCode = 24)
+def Xform "World" {
+    double3 xformOp:translate.timeSamples = {0: (0,0,0), 24: (24,0,0)}
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    def Xform "GazeMarker" {}
+"#);
+    for (name, source) in [("Inherited", "[]"), ("Explicit", "</World/Explicit/Rig/Idle>")] {
+        text.push_str(&format!(r#"
+    def Xform "{name}" (prepend references = @{actor}@) {{
+        custom rel idtx:animation:idle:source = {source}
+        custom uniform bool idtx:animation:idle:autoPlay = false
+        over "Rig" {{
+            def Cube "Accessory" {{
+                double size = 0.1
+            }}
+            def Cube "Reset" {{
+                double size = 0.2
+                double3 xformOp:translate = (5,0,0)
+                uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate"]
+            }}
+        }}
+    }}
+"#, actor = actor.display()));
+    }
+    text.push_str("}\n");
+    std::fs::write(&path, text).unwrap();
+    let (device, queue) = gpu();
+    let mut session = StudioSession::open_with_gpu(&path, device, queue, [64, 64],
+        TextureDecodeConfig::FULL_RESOLUTION, RenderWorldUnitScale::METRE).unwrap();
+    session.service.author_session_transform("/World/GazeMarker", Mat4::IDENTITY.to_cols_array().map(f64::from)).unwrap();
+    session.tick().unwrap();
+    session.tick_animation(0.0).unwrap();
+    session.control_clip("/World/Inherited", "idle", ClipTransport::Play).unwrap();
+    session.control_clip("/World/Explicit", "idle", ClipTransport::SetSpeed(0.5)).unwrap();
+    session.control_clip("/World/Explicit", "idle", ClipTransport::Play).unwrap();
+    session.apply_playback_request(idtx_scene::PlaybackRequest::Play);
+    session.tick_animation(0.0).unwrap();
+    session.prepare_presentation(1.0);
+    let mut serial = session.last_snapshot.as_ref().unwrap().serial;
+    let mesh_serials: Vec<_> = session.last_snapshot.as_ref().unwrap().meshes.iter()
+        .map(|m| (m.prim_path.clone(), m.mesh.serial)).collect();
+    let mut oracle = StageService::open(&path).unwrap();
+    let mut placement_tc: f64 = 0.0;
+    for frame in 1..=8 {
+        // Real runtime traffic: unrelated USD writes must not make a warmed
+        // bone-only clip take full hydration/extraction again.
+        session.service.author_session_transform("/World/GazeMarker",
+            Mat4::from_translation(Vec3::new(frame as f32, 0.0, 0.0)).to_cols_array().map(f64::from)).unwrap();
+        session.tick().unwrap();
+        if frame == 5 { session.control_clip("/World/Inherited", "idle", ClipTransport::Pause).unwrap(); }
+        // Pause acquires ownership and requests one initial sample by contract.
+        let initial = frame == 5;
+        placement_tc += 0.25;
+        #[cfg(feature = "collision-metrics")]
+        let refits = session.world().get_resource::<idtx_scene::CollisionBvh>().unwrap().metrics().refits;
+        session.tick_animation(1.0 / 96.0).unwrap();
+        #[cfg(feature = "collision-metrics")]
+        assert_eq!(session.world().get_resource::<idtx_scene::CollisionBvh>().unwrap().metrics().refits, refits + 1,
+            "both clips share one scoped BVH refit");
+        let maintenance = session.prepare_presentation(1.0);
+        if initial {
+            assert!(maintenance.extracted, "transport's initial sample must still be full");
+            serial = session.last_snapshot.as_ref().unwrap().serial;
+        } else {
+            assert!(!maintenance.extracted, "bone-only frame {frame} must use palette/matrix patches");
+            assert_eq!(session.last_snapshot.as_ref().unwrap().serial, serial);
+        }
+        for (path, serial) in &mesh_serials {
+            assert_eq!(session.last_snapshot.as_ref().unwrap().meshes.iter()
+                .find(|m| &m.prim_path == path).unwrap().mesh.serial, *serial);
+        }
+        for (name, tc) in [("Inherited", placement_tc.min(1.0)), ("Explicit", placement_tc * 0.5)] {
+            let owner = format!("/World/{name}");
+            let clip = oracle.animation_clips(&owner).unwrap().remove(0);
+            let full = oracle.sample_animation_clip_with_placement(&clip, tc, placement_tc, false).unwrap();
+            let skeleton = session.hydrator.entity_for_path(&format!("{owner}/Rig/Skeleton")).unwrap();
+            let pose = &session.world().get::<idtx_scene::SkeletonPoseComp>(skeleton).unwrap().record;
+            assert_eq!(pose.skinning_transforms, full.skeleton_poses[0].skinning_transforms);
+            assert_eq!(pose.skeleton_world_transform, full.skeleton_poses[0].skeleton_world_transform);
+            for (child, x) in [("Accessory", placement_tc as f32), ("Reset", 5.0)] {
+                let actual = rendered_matrix(&session, &format!("{owner}/Rig/{child}")).w_axis.x;
+                assert!((actual - x).abs() < 1e-5, "frame {frame} {owner}/{child}: {actual} != {x}");
+                #[cfg(feature = "collision-bvh")]
+                {
+                    let entity = session.hydrator.entity_for_path(&format!("{owner}/Rig/{child}")).unwrap();
+                    let candidates = session.world().get_resource::<idtx_scene::CollisionBvh>().unwrap()
+                        .query_ray(Vec3::new(x, -0.025, 0.5), Vec3::NEG_Z, 1.0);
+                    assert!(candidates.iter().any(|(e, _)| *e == entity), "moved accessory must remain pickable");
+                }
+            }
+            let mesh = session.hydrator.entity_for_path(&format!("{owner}/Rig/Triangle")).unwrap();
+            let bounds = session.world().get::<idtx_scene::BoundsComp>(mesh).unwrap();
+            let expected = full.bounds.iter().find(|b| oracle.path_for(b.prim)
+                .is_some_and(|p| p.ends_with("/Triangle"))).unwrap();
+            assert!(Vec3::from(bounds.minimum).abs_diff_eq(expected.minimum.into(), 1e-5));
+            assert!(Vec3::from(bounds.maximum).abs_diff_eq(expected.maximum.into(), 1e-5));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires OpenUSD and headless GPU"]
+fn inherited_skeletal_timelines_retain_full_sampling_for_geometry_transforms_and_cpu_skinning() {
+    idtx_usd_extension::install().unwrap();
+    let actor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/animation-playback/actor.usda");
+    for (name, edits) in [
+        ("points", r#"over "Triangle" {
+            point3f[] points.timeSamples = {0: [(0,0,0), (1,0,0), (0,1,0)], 24: [(0,0,0), (3,0,0), (0,1,0)]}
+        }"#),
+        ("transform", r#"double3 xformOp:translate.timeSamples = {0: (0,0,0), 24: (0,4,0)}
+            uniform token[] xformOpOrder = ["xformOp:translate"]"#),
+        ("cpu", r#"over "Triangle" {
+            uniform token primvars:skel:skinningMethod = "dualQuaternion"
+        }"#),
+        ("instancer", r#"def PointInstancer "Instances" {
+            rel prototypes = </Actor/Rig/Instances/Proto>
+            int[] protoIndices = [0]
+            point3f[] positions = [(0,0,0)]
+            float3[] scales.timeSamples = {0: [(1,1,1)], 24: [(3,3,3)]}
+            def Cube "Proto" {}
+        }"#),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{name}.usda"));
+        std::fs::write(&path, format!(r#"#usda 1.0
+(timeCodesPerSecond = 24)
+def Xform "Actor" (prepend references = @{actor}@) {{
+    custom rel idtx:animation:idle:source = []
+    custom uniform bool idtx:animation:idle:autoPlay = false
+    over "Rig" {{
+        {edits}
+    }}
+}}
+"#, actor = actor.display())).unwrap();
+        let (device, queue) = gpu();
+        let mut session = StudioSession::open_with_gpu(&path, device, queue, [32, 32],
+            TextureDecodeConfig::FULL_RESOLUTION, RenderWorldUnitScale::METRE).unwrap();
+        session.tick_animation(0.0).unwrap();
+        session.control_clip("/Actor", "idle", ClipTransport::Play).unwrap();
+        session.tick_animation(0.0).unwrap();
+        session.prepare_presentation(1.0);
+        session.tick_animation(0.25).unwrap();
+        assert!(session.prepare_presentation(1.0).extracted, "{name} requires a full sample");
+        let mesh = session.hydrator.entity_for_path("/Actor/Rig/Triangle").unwrap();
+        match name {
+            "points" => assert!((session.world().get::<idtx_scene::MeshComp>(mesh).unwrap().points[1][0] - 1.5).abs() < 1e-5),
+            "transform" => assert!((session.world().get::<WorldTransform>(mesh).unwrap().matrix.w_axis.y - 1.0).abs() < 1e-5),
+            "instancer" => {
+                let entity = session.hydrator.entity_for_path("/Actor/Rig/Instances").unwrap();
+                let instances = session.world().get::<idtx_scene::PointInstancerComp>(entity).unwrap();
+                assert!((instances.transforms[0][0] - 1.5).abs() < 1e-5);
+            }
+            _ => assert_eq!(session.world().get::<idtx_scene::SkinBindingComp>(mesh).unwrap().record.execution,
+                idtx_usd::SkinningExecution::CpuOpenUsd),
+        }
+    }
+}
+
+/// Optional reproduction against Cabbage's generated USDZ timeline wrappers.
+/// Source assets stay read-only; only the temporary containing stage is authored.
+#[test]
+#[ignore = "requires OpenUSD, headless GPU and IDTX_ANIMATION_TEMPLATE_DIR"]
+fn imported_skeletal_timelines_keep_real_asset_geometry_warm() {
+    idtx_usd_extension::install().unwrap();
+    let templates = std::path::PathBuf::from(std::env::var("IDTX_ANIMATION_TEMPLATE_DIR").unwrap());
+    let mut paths: Vec<_> = std::fs::read_dir(templates).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "usda")).collect();
+    paths.sort();
+    assert_eq!(paths.len(), 2, "use the biplane + drummer wrapper directory");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two-imported-timelines.usda");
+    let mut text = String::from("#usda 1.0\n(metersPerUnit = 1\n upAxis = \"Y\"\n timeCodesPerSecond = 24)\ndef Xform \"World\" {\n");
+    for (i, template) in paths.iter().enumerate() {
+        text.push_str(&format!("def Xform \"Actor{i}\" (prepend references = @{}@) {{}}\n", template.display()));
+    }
+    text.push_str("}\n");
+    std::fs::write(&path, text).unwrap();
+    let (device, queue) = gpu();
+    let mut session = StudioSession::open_with_gpu(&path, device, queue, [64, 64],
+        TextureDecodeConfig::FULL_RESOLUTION, RenderWorldUnitScale::METRE).unwrap();
+    session.tick_animation(0.0).unwrap();
+    for i in 0..2 {
+        session.control_clip(&format!("/World/Actor{i}"), "cabbage_timeline", ClipTransport::Play).unwrap();
+    }
+    session.tick_animation(0.0).unwrap();
+    session.prepare_presentation(1.0);
+    let serial = session.last_snapshot.as_ref().unwrap().serial;
+    let meshes: Vec<_> = session.last_snapshot.as_ref().unwrap().meshes.iter()
+        .map(|m| (m.prim_path.clone(), m.mesh.serial)).collect();
+    assert!(meshes.len() >= 56);
+    let mut times = Vec::new();
+    for _ in 0..60 {
+        let start = std::time::Instant::now();
+        session.tick_animation(1.0 / 90.0).unwrap();
+        assert!(!session.prepare_presentation(1.0).extracted);
+        times.push(start.elapsed());
+        let snapshot = session.last_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.serial, serial);
+        for (path, mesh_serial) in &meshes {
+            assert_eq!(snapshot.meshes.iter().find(|m| &m.prim_path == path).unwrap().mesh.serial, *mesh_serial);
+        }
+    }
+    times.sort_unstable();
+    eprintln!("biplane + drummer, {} meshes, animation + snapshot CPU: p50={:?}, p95={:?}; 0 warm full extracts",
+        meshes.len(), times[30], times[57]);
 }

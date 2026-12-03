@@ -87,6 +87,15 @@ pub enum MultiplayerOp {
         target: u64,
         transform: [f32; 16],
     },
+    ScenePayload {
+        parent: u64,
+        asset: String,
+        transform: [f32; 16],
+    },
+    SceneApplyApi {
+        target: u64,
+        schema: String,
+    },
     SceneActive {
         target: u64,
         active: bool,
@@ -98,7 +107,8 @@ impl MultiplayerOp {
     pub fn is_scene_edit(&self) -> bool {
         matches!(
             self,
-            Self::SceneSpawn { .. } | Self::SceneTransform { .. } | Self::SceneActive { .. }
+            Self::SceneSpawn { .. } | Self::ScenePayload { .. } | Self::SceneApplyApi { .. }
+                | Self::SceneTransform { .. } | Self::SceneActive { .. }
         )
     }
     /// URL selection is still subject to the host network/auth policy.
@@ -156,6 +166,9 @@ impl MultiplayerOp {
                 transform,
             } => *parent != 0 && text(type_name, 64) && matrix(transform),
             Self::SceneTransform { target, transform } => *target != 0 && matrix(transform),
+            Self::ScenePayload { parent, asset, transform } => *parent != 0 && text(asset, 4096) && matrix(transform),
+            Self::SceneApplyApi { target, schema } => *target != 0 && text(schema, 256)
+                && schema.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             Self::SceneActive { target, .. } => *target != 0,
             _ => true,
         }

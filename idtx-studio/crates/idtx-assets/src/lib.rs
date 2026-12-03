@@ -40,44 +40,56 @@ fn has_builtin(dir: &std::path::Path) -> bool {
 /// Discovery order:
 /// 1. [`ENV_BUILTIN_DIR`] if it names a dir that contains `built-in/`.
 /// 2. The executable's directory (`<exe>/built-in/`), the packaged layout.
-/// 3. This crate's manifest dir (`crates/idtx-assets/built-in/`), the dev
-///    layout, else walking up the ancestor chain for a
-///    `crates/idtx-assets/built-in` tree (so a nested cwd still finds it).
+/// 3. The executable's ancestor checkout (`crates/idtx-assets/built-in/`),
+///    the dev layout, so a relocated binary uses its current checkout.
+/// 4. This crate's build-time manifest dir, else its ancestor chain, for a
+///    `crates/idtx-assets/built-in` tree (e.g. an external Cargo target dir).
 ///
-/// Falls back to the crate manifest dir (branch 3's anchor) even when no
+/// Falls back to the crate manifest dir (branch 4's anchor) even when no
 /// `built-in/` is found, so the returned path is always well-formed; callers
 /// that must have real files should check [`builtin_tree`] exists.
 #[must_use]
 pub fn builtin_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-
-    // Priority-ordered candidate search dirs:
-    // 1. explicit override, 2. the executable's dir (packaged), 3. the crate's
-    // own dir (dev). The first that actually contains `built-in/` wins.
     let env_dir = std::env::var_os(ENV_BUILTIN_DIR).map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let candidates = env_dir
-        .into_iter()
-        .chain(exe_dir)
-        .chain(std::iter::once(manifest_dir.clone()));
-    for dir in candidates {
-        if has_builtin(&dir) {
-            return dir;
+
+    discover_builtin_root(env_dir.as_deref(), exe_dir.as_deref(), &manifest_dir)
+}
+
+fn discover_builtin_root(
+    env_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    manifest_dir: &Path,
+) -> PathBuf {
+    for dir in env_dir.into_iter().chain(exe_dir) {
+        if has_builtin(dir) {
+            return dir.to_path_buf();
         }
     }
 
-    // Dev fallback: walk up for a `crates/idtx-assets/built-in` tree (nested cwd).
-    for ancestor in manifest_dir.ancestors() {
+    // The binary may have been built in a temporary worktree or reused from a
+    // shared target dir. Its current checkout wins even if that old worktree
+    // still has a partial built-in tree (player layers but no behavior sources).
+    if let Some(dir) = exe_dir.and_then(workspace_builtin_root) {
+        return dir;
+    }
+    if has_builtin(manifest_dir) {
+        return manifest_dir.to_path_buf();
+    }
+    workspace_builtin_root(manifest_dir).unwrap_or_else(|| manifest_dir.to_path_buf())
+}
+
+fn workspace_builtin_root(start: &Path) -> Option<PathBuf> {
+    for ancestor in start.ancestors() {
         let candidate = ancestor.join("crates").join("idtx-assets");
         if has_builtin(&candidate) {
-            return candidate;
+            return Some(candidate);
         }
     }
-
-    // Nothing found — return the crate dir so the path is at least well-formed.
-    manifest_dir
+    None
 }
 
 /// The absolute path of the `built-in/` tree itself (`builtin_root()/built-in`).
@@ -169,10 +181,7 @@ mod tests {
     #[test]
     fn env_override_wins_when_it_has_the_tree() {
         let dir = scratch_with_tree("env");
-        // SAFETY: single-threaded test; restore after.
-        unsafe { std::env::set_var(ENV_BUILTIN_DIR, &dir) };
-        let root = builtin_root();
-        unsafe { std::env::remove_var(ENV_BUILTIN_DIR) };
+        let root = discover_builtin_root(Some(&dir), None, Path::new(env!("CARGO_MANIFEST_DIR")));
         assert_eq!(
             root.canonicalize().unwrap(),
             dir.canonicalize().unwrap(),
@@ -186,14 +195,45 @@ mod tests {
     fn env_override_ignored_when_tree_absent() {
         let empty = std::env::temp_dir().join(format!("idtx-builtin-empty-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
-        unsafe { std::env::set_var(ENV_BUILTIN_DIR, &empty) };
-        let root = builtin_root();
-        unsafe { std::env::remove_var(ENV_BUILTIN_DIR) };
+        let root = discover_builtin_root(Some(&empty), None, Path::new(env!("CARGO_MANIFEST_DIR")));
         assert_ne!(
             root, empty,
             "an override without built-in/ must fall through to discovery"
         );
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn relocated_dev_binary_prefers_its_checkout_over_a_stale_build_tree() {
+        // A removed build worktree can retain its player layers but lose the
+        // Rust behavior sources they reference. This was the XR cook failure.
+        let stale = scratch_with_tree("stale-worktree");
+        let workspace = stale.join("active-checkout");
+        let assets = workspace.join("crates/idtx-assets");
+        let players = assets.join("built-in/players");
+        let behaviors = assets.join("built-in/behaviors");
+        std::fs::create_dir_all(&players).unwrap();
+        std::fs::create_dir_all(&behaviors).unwrap();
+        std::fs::write(players.join("Player.usd"), b"#usda 1.0\n").unwrap();
+        std::fs::write(behaviors.join("hmd_camera_sync.rs"), b"// source\n").unwrap();
+        let exe_dir = workspace.join("target/debug");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let root = discover_builtin_root(None, Some(&exe_dir), &stale);
+        assert_eq!(root, assets, "the executable's checkout must win over a stale build-time tree");
+        assert!(root.join("built-in/behaviors/hmd_camera_sync.rs").is_file());
+        assert_eq!(
+            discover_builtin_root(None, Some(&exe_dir), &stale.join("removed")),
+            assets,
+            "discovery must also work after the build-time tree is fully removed"
+        );
+
+        // Explicit and packaged roots must still take precedence over the dev tree.
+        let packaged = exe_dir.join("built-in");
+        std::fs::create_dir_all(&packaged).unwrap();
+        assert_eq!(discover_builtin_root(None, Some(&exe_dir), &stale), exe_dir);
+        assert_eq!(discover_builtin_root(Some(&stale), Some(&exe_dir), &assets), stale);
+        let _ = std::fs::remove_dir_all(&stale);
     }
 
     #[test]

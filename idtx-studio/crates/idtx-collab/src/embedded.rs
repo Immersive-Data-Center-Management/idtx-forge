@@ -43,14 +43,20 @@ pub enum MutationStatus {
     },
 }
 
-/// Additive metadata decoded alongside the legacy protobuf model. Keeping it
-/// separate preserves source compatibility for existing `BaseMessage` literals.
-#[derive(Clone, PartialEq, prost::Message)]
+/// Correlation metadata from the decoded Core envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EnvelopeMetadata {
-    #[prost(string, tag = "19")]
     pub origin_membership_id: String,
-    #[prost(string, tag = "20")]
     pub epoch: String,
+}
+
+impl From<&BaseMessage> for EnvelopeMetadata {
+    fn from(frame: &BaseMessage) -> Self {
+        Self {
+            origin_membership_id: frame.origin_membership_id.clone(),
+            epoch: frame.epoch.clone(),
+        }
+    }
 }
 
 struct Pending {
@@ -220,6 +226,20 @@ impl EmbeddedOperations {
                 pending.echoes += 1;
                 false
             }
+            base_message::Payload::SetPrimApiSchemasBroadcast(broadcast) => {
+                let Some(base_message::Payload::SetPrimApiSchemas(request)) = &pending.request.payload else { return false; };
+                if request.prim_path != broadcast.prim_path { return false; }
+                pending.canonical_path = Some(broadcast.prim_path.clone());
+                pending.echoes += 1;
+                false
+            }
+            base_message::Payload::SetPrimApiSchemasAck(ack) => {
+                let Some(base_message::Payload::SetPrimApiSchemas(request)) = &pending.request.payload else { return false; };
+                if request.prim_path != ack.prim_path { return false; }
+                pending.ack = Some((frame.server_seq, if ack.failed.is_empty() { MutationStatus::Applied }
+                    else { MutationStatus::Rejected { reason: format!("API schema assignment failed: {:?}", ack.failed) } }));
+                true
+            }
             base_message::Payload::XformBroadcast(transform) => {
                 if let Some(update) = &transform.update {
                     pending.canonical_path = Some(update.prim_path.clone());
@@ -295,9 +315,15 @@ impl EmbeddedOperations {
                     continue;
                 }
             }
+            // Payload readiness includes off-thread asset preparation and USD
+            // composition. Give it the same bounded window as stage preparation;
+            // ordinary transforms/schema writes keep their short acknowledgement
+            // deadline. Neither timeout permits automatic replay.
+            let deadline = if matches!(&pending.request.payload,
+                Some(base_message::Payload::CreatePrim(request)) if request.r#type == proto::PrimType::Ref as i32) { 120 } else { 10 };
             if pending
                 .sent
-                .is_some_and(|sent| sent.elapsed() >= Duration::from_secs(10))
+                .is_some_and(|sent| sent.elapsed() >= Duration::from_secs(deadline))
             {
                 complete.push((
                     id,
@@ -324,6 +350,7 @@ impl EmbeddedOperations {
             Some(base_message::Payload::SetPrimAttributes(request)) => {
                 Some(request.prim_path.clone())
             }
+            Some(base_message::Payload::SetPrimApiSchemas(request)) => Some(request.prim_path.clone()),
             _ => None,
         };
         if matches!(status, MutationStatus::Indeterminate { .. }) {
@@ -407,6 +434,7 @@ mod tests {
                     active: true,
                 },
             )),
+            ..Default::default()
         }
     }
     fn ack(id: u64, seq: u64) -> BaseMessage {
@@ -420,6 +448,58 @@ mod tests {
             })),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn schema_readiness_requires_its_own_applied_echo_and_surfaces_rejection() {
+        let mut operations = operations();
+        let op = proto::ApiSchemaListOperation { r#type: proto::ApiSchemaListOpType::Appended as i32, schemas: vec!["IdtxCollisionBodyAPI".into()] };
+        let request = |id| BaseMessage { request_id: id,
+            payload: Some(base_message::Payload::SetPrimApiSchemas(proto::SetPrimApiSchemasRequest {
+                session_id: "session".into(), prim_path: "/World/Asset".into(), operations: vec![op.clone()],
+            })), ..Default::default() };
+        assert!(operations.admit(request(1))); operations.next_outbound();
+        let echo = BaseMessage { request_id: 1, server_seq: 5,
+            payload: Some(base_message::Payload::SetPrimApiSchemasBroadcast(proto::SetPrimApiSchemasBroadcast {
+                prim_path: "/World/Asset".into(), operations: vec![op.clone()], replace: false,
+            })), ..Default::default() };
+        let result = BaseMessage { request_id: 1, server_seq: 5,
+            payload: Some(base_message::Payload::SetPrimApiSchemasAck(proto::SetPrimApiSchemasAck {
+                prim_path: "/World/Asset".into(), failed: vec![],
+            })), ..Default::default() };
+        assert!(operations.observe(&result, &metadata()));
+        assert!(operations.drain_results(5).is_empty(), "transport acknowledgement is not readiness");
+        assert!(!operations.observe(&echo, &metadata()));
+        assert!(operations.drain_results(5).is_empty());
+        operations.applied(1, "mine", "epoch-1");
+        assert_eq!(operations.drain_results(5)[0].status, MutationStatus::Applied);
+
+        assert!(operations.admit(request(2))); operations.next_outbound();
+        let mut failed = result;
+        failed.request_id = 2;
+        if let Some(base_message::Payload::SetPrimApiSchemasAck(ack)) = &mut failed.payload {
+            ack.failed.push(proto::ApiSchemaError { name: "IdtxCollisionBodyAPI".into(), reason: proto::ApiSchemaFailureReason::UnknownSchema as i32,
+                detail: "unknown schema".into(), operation_index: 0, schema_index: Some(0) });
+        }
+        operations.observe(&failed, &metadata());
+        assert!(matches!(operations.drain_results(5)[0].status, MutationStatus::Rejected { .. }));
+    }
+
+    #[test]
+    fn payload_preparation_can_outlive_the_normal_mutation_deadline() {
+        let mut operations = operations();
+        let payload = BaseMessage { request_id: 1,
+            payload: Some(base_message::Payload::CreatePrim(proto::CreatePrimRequest {
+                parent_path: "/World/Asset".into(), r#type: proto::PrimType::Ref as i32,
+                ref_type: Some(proto::PrimRefType::Payload as i32), reference_path: Some("./model.usda".into()),
+                ..Default::default()
+            })), ..Default::default() };
+        assert!(operations.admit(payload)); operations.next_outbound();
+        operations.pending.get_mut(&1).unwrap().sent = Some(Instant::now() - Duration::from_secs(20));
+        assert!(operations.drain_results(0).is_empty());
+        operations.pending.get_mut(&1).unwrap().sent = Some(Instant::now() - Duration::from_secs(121));
+        assert!(matches!(operations.drain_results(0)[0].status, MutationStatus::Indeterminate { .. }));
+        assert!(operations.next_outbound().is_none());
     }
 
     #[test]

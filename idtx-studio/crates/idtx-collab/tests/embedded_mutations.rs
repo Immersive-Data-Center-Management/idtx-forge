@@ -5,7 +5,6 @@ use idtx_collab::{
 };
 use idtx_net_guard::NetworkPolicy;
 use prost::Message as _;
-use serde_json::json;
 use std::{
     net::TcpListener,
     sync::mpsc,
@@ -13,28 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, PartialEq, prost::Message)]
-struct Metadata {
-    #[prost(string, tag = "19")]
-    membership: String,
-    #[prost(string, tag = "20")]
-    epoch: String,
-}
 fn frame(payload: base_message::Payload, id: u64, seq: u64, member: &str) -> tungstenite::Message {
-    let mut bytes = BaseMessage {
+    let bytes = BaseMessage {
         session_id: Some("session".into()),
         request_id: id,
         server_seq: seq,
         payload: Some(payload),
+        origin_membership_id: member.into(),
+        epoch: "epoch-1".into(),
     }
     .encode_to_vec();
-    bytes.extend(
-        Metadata {
-            membership: member.into(),
-            epoch: "epoch-1".into(),
-        }
-        .encode_to_vec(),
-    );
     tungstenite::Message::Binary(bytes.into())
 }
 fn ack(id: u64, seq: u64) -> tungstenite::Message {
@@ -88,16 +75,22 @@ fn shared_mutation_results_require_own_canonical_application() {
             .unwrap();
         let mut socket = tungstenite::accept(stream).unwrap();
         socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"collaboration.handshake",
-            "membership_id":"mine","epoch":"epoch-1"})
-                .to_string()
-                .into(),
+            .send(frame(
+                base_message::Payload::Handshake(proto::Handshake {
+                    membership_id: "mine".into(),
+                    epoch: "epoch-1".into(),
+                    mode: "collaborative_runtime".into(),
+                    profile: "embedded-v1".into(),
+                    ..Default::default()
+                }),
+                0,
+                0,
+                "",
             ))
             .unwrap();
         socket
             .send(frame(
-                base_message::Payload::SnapshotComplete(proto::SnapshotComplete {}),
+                base_message::Payload::SnapshotComplete(proto::SnapshotComplete::default()),
                 0,
                 0,
                 "",
@@ -212,6 +205,24 @@ fn shared_mutation_results_require_own_canonical_application() {
                 "mine",
             ))
             .unwrap();
+        let tungstenite::Message::Binary(bytes) = socket.read().unwrap() else {
+            panic!("expected API-schema request")
+        };
+        let schemas = BaseMessage::decode(bytes).unwrap();
+        let Some(base_message::Payload::SetPrimApiSchemas(request)) = schemas.payload else {
+            panic!("expected API-schema payload")
+        };
+        assert_eq!(request.operations[0].r#type, proto::ApiSchemaListOpType::Appended as i32);
+        socket.send(frame(
+            base_message::Payload::SetPrimApiSchemasBroadcast(proto::SetPrimApiSchemasBroadcast {
+                prim_path: request.prim_path.clone(), operations: request.operations, replace: false,
+            }), schemas.request_id, 5, "mine",
+        )).unwrap();
+        socket.send(frame(
+            base_message::Payload::SetPrimApiSchemasAck(proto::SetPrimApiSchemasAck {
+                prim_path: request.prim_path, failed: Vec::new(),
+            }), schemas.request_id, 5, "mine",
+        )).unwrap();
         stopped.recv_timeout(Duration::from_secs(5)).unwrap();
     });
     let policy = NetworkPolicy::new(true, vec!["127.0.0.1".into()])
@@ -292,6 +303,20 @@ fn shared_mutation_results_require_own_canonical_application() {
         matches!(changed.status, MutationStatus::Partial { failed } if failed.len() == 1
         && failed[0].reason == proto::AttributeFailureReason::ContentPolicy as i32)
     );
+    let schemas = client.send_api_schemas_tracked("/World/CanonicalCube", vec![proto::ApiSchemaListOperation {
+        r#type: proto::ApiSchemaListOpType::Appended as i32,
+        schemas: vec!["IdtxCollisionBodyAPI".into()],
+    }]).unwrap();
+    let echo = next(&client);
+    assert_eq!(echo.origin_membership_id, "mine");
+    assert_eq!(echo.epoch, "epoch-1");
+    assert!(matches!(&echo.kind, idtx_collab::client::RemoteEditKind::SetApiSchemas { operations, .. }
+        if operations[0].schemas == ["IdtxCollisionBodyAPI"]));
+    assert!(client.drain_mutation_results().is_empty());
+    assert!(client.acknowledge_inbound(&echo));
+    let applied = result(&client);
+    assert_eq!(applied.request_id, schemas);
+    assert_eq!(applied.status, MutationStatus::Applied);
     assert!(
         client.operation_journal().is_empty(),
         "accepted operations release their flow-control budget"

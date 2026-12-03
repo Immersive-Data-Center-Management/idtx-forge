@@ -283,8 +283,18 @@ ViewportProjectionRaw project_animation_binding(const StageHandle& handle, rust:
         if (mode != 0) {
             // Visibility inherits from placement ancestors even when only
             // matrices/palettes change. Carry it without re-extracting meshes.
+            UsdGeomXformCache transforms{UsdTimeCode(tc)};
             for (const auto& root : ctx.roots) {
                 for (const auto& prim : UsdPrimRange(ctx.stage->GetPrimAtPath(SdfPath(root)))) {
+                    // Palette-only clips can contain rigid accessories. Their
+                    // placement must follow the containing timeline too, while
+                    // keeping geometry/materials on the warm snapshot path.
+                    if (mode == 1 && prim.IsA<UsdGeomXformable>()) {
+                        TransformRecordRaw record;
+                        record.path = rust::String(prim.GetPath().GetString());
+                        append_matrix(transforms.GetLocalToWorldTransform(prim), &record.world_matrix);
+                        out.transforms.push_back(std::move(record));
+                    }
                     const UsdGeomImageable imageable(prim);
                     if (!imageable) continue;
                     VisibilityRecordRaw record;

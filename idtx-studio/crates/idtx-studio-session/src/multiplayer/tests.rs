@@ -300,6 +300,19 @@ def Xform "World" {
     );
     assert!(ad.socket.is_synced() && bd.socket.is_synced());
 
+    // Deliver the exact transient rejection that used to poison Domain::error.
+    // Subsequent real Core creation/transform tickets below must still succeed.
+    let mut service = std::mem::take(&mut a.multiplayer);
+    let domain = service.domain.as_mut().unwrap();
+    let received = Instant::now();
+    domain.pose_publisher.sent(PosePublisher::request_id(1, 1), 1, received);
+    domain.presence_result(&mut a, &json!({"type":"presence.result", "request_id":"pose:1:1",
+        "ok":false, "error":"rate_limited"}), received);
+    assert!(domain.error.is_none(), "transient presence throttling cannot fail the shared scene");
+    assert_eq!(domain.pose_publisher.state(), "throttled");
+    assert!(!domain.pose_publisher.ready(received));
+    a.multiplayer = service;
+
     let before: std::collections::HashSet<_> = a
         .hydrator
         .world_mut()

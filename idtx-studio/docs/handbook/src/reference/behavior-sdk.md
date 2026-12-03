@@ -593,7 +593,7 @@ The current public SDK does not have a general `set_attribute`, asset-reference
 mutation, or unrestricted USD handle. Define richer reusable structures as
 prepared prototypes and spawn them through the bounded interface below.
 
-## Reference spawning and callbacks
+## Reference/payload spawning and callbacks
 
 Reference spawning selects a **registered, prepared prototype ID**, not an
 arbitrary file path or network URL. Preparation belongs to the runtime/cook
@@ -651,10 +651,19 @@ capture a closure environment; retain application state in behavior fields.
 | API | Return / behavior |
 |---|---|
 | `spawn_reference(parent, name, prototype_id, &pose, &context)` | `Result<SpawnTicket>`; poll later. |
+| `spawn_payload(parent, name, prototype_id, &pose, &context)` | Same ticket lifecycle; authors and loads a USD payload to the registered asset. |
 | `spawn_reference_with_connections(..., connections)` | Same, with connection envelope. |
 | `spawn_status(ticket)` | `Result<SpawnResult>`; successful terminal reads consume the result. |
 | `spawn_reference_async(..., handler)` | Ticket immediately, one terminal callback while requester remains live. |
 | `spawn_reference_with_connections_async(..., connections, handler)` | Callback form with connections. |
+
+`spawn_payload` creates an actual payload arc on the new session prim. The
+runtime registry supplies its resolved asset path and target prim, including
+cook-time relocation. It uses the `as_payload: true` spawn-envelope extension;
+references omit that field and remain compatible with older ABI-3 hosts. A host
+without the extension rejects payload requests explicitly. Payloads share the
+same capability grant, quotas, rollback, ownership and readiness handling as
+references. USD payload load state is established before projection.
 
 The state progression is:
 

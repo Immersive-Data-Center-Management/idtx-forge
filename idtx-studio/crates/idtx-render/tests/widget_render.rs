@@ -82,6 +82,84 @@ fn hydrate_and_extract(fixture: &str, aspect: f32) -> RenderWorldSnapshot {
     RenderWorldSnapshot::extract(world, aspect, glam::Mat4::IDENTITY)
 }
 
+/// A nearby transparent radial panel must composite over a farther console in
+/// either extraction order, with the console still visible through its hole.
+#[test]
+#[ignore = "requires USD link (IDTX_USD_DIR + DYLD_LIBRARY_PATH) and a wgpu adapter"]
+fn overlapping_widgets_blend_back_to_front_in_both_eyes() {
+    use glam::{Mat4, Vec3};
+    use idtx_render::scene_extract::{RenderCameraDesc, WidgetPanel};
+    use idtx_scene::{WidgetBillboard, WidgetElement, WidgetElementKind, WidgetLayout, WidgetSpace};
+    use idtx_scene::widget_layout::{RadialSettings, WidgetSurface};
+
+    let Some(mut renderer) = try_renderer() else { return; };
+    let mut elements = vec![WidgetElement {
+        path: "Items".into(), kind: WidgetElementKind::Container, layout: WidgetLayout::Radial,
+        radial: RadialSettings { inner_radius: 0.15, outer_radius: 0.36, start_angle: -60.0,
+            gap_angle: 5.0, ..Default::default() },
+        ..Default::default()
+    }];
+    for name in ["Create", "Save", "Leave"] {
+        elements.push(WidgetElement {
+            path: format!("Items/{name}"), kind: WidgetElementKind::Button, depth: 1,
+            parent_layout: WidgetLayout::Radial, color: [0.0, 0.8, 0.0],
+            ..Default::default()
+        });
+    }
+    let menu = WidgetPanel {
+        prim_path: "/World/PalmMenu".into(), world_matrix: Mat4::IDENTITY,
+        size: [0.32; 2], resolution: [256; 2], billboard: WidgetBillboard::None,
+        double_sided: true, opacity: 1.0, space: WidgetSpace::World,
+        surface: WidgetSurface { opacity: 0.0, ..Default::default() },
+        highlight: None, elements, content_hash: 1,
+    };
+    let console = WidgetPanel {
+        prim_path: "/World/Console".into(), size: [0.9, 0.65],
+        surface: WidgetSurface { opacity: 1.0, color: [0.8, 0.0, 0.0], ..Default::default() },
+        elements: Vec::new(), ..menu.clone()
+    };
+    let target = renderer.create_frame_target(256, 256);
+    let projection = Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 1.0, 0.01, 10.0);
+    for yaw in [0.0, std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
+        let rig = Mat4::from_translation(Vec3::new(2.0, 1.6, -3.0)) * Mat4::from_rotation_y(yaw);
+        for eye in [-0.032, 0.032] {
+            let view = (rig * Mat4::from_translation(Vec3::new(eye, 0.0, 0.0))).inverse();
+            let mut near = menu.clone();
+            near.world_matrix = rig * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.6));
+            let mut far = console.clone();
+            far.world_matrix = rig * Mat4::from_translation(Vec3::new(0.0, 0.0, -1.4));
+            let pixel_at = |pixels: &[u8], local: Vec3| {
+                let ndc = (projection * view).project_point3(rig.transform_point3(local));
+                let x = ((ndc.x + 1.0) * 128.0) as usize;
+                let y = ((1.0 - ndc.y) * 128.0) as usize;
+                pixels[(y * 256 + x) * 4..(y * 256 + x) * 4 + 4].to_vec()
+            };
+            let mut previous = None;
+            for panels in [vec![near.clone(), far.clone()], vec![far, near]] {
+                let snapshot = RenderWorldSnapshot {
+                    widget_camera: Some(rig), widget_panels: panels,
+                    camera: Some(RenderCameraDesc {
+                        prim_path: "/Camera".into(), view, projection, clip_near: 0.01,
+                        clip_far: 10.0, fov_horizontal: std::f32::consts::FRAC_PI_3, exposure_ev: 0.0,
+                    }),
+                    ..Default::default()
+                };
+                renderer.render(&target, &snapshot, false);
+                let pixels = renderer.read_pixels(&target).expect("readback");
+                let ring = pixel_at(&pixels, Vec3::new(0.0, 0.085, -0.6));
+                let hole = pixel_at(&pixels, Vec3::new(0.0, 0.0, -0.6));
+                assert!(i32::from(ring[1]) > i32::from(ring[0]) + 40,
+                    "far console covered the near ring: yaw={yaw}, eye={eye}, pixel={ring:?}");
+                assert!(i32::from(hole[0]) > i32::from(hole[1]) + 40,
+                    "transparent menu hole covered the console: {hole:?}");
+                let samples = (ring, hole);
+                if let Some(before) = &previous { assert_eq!(&samples, before, "extraction order changed blending"); }
+                previous = Some(samples);
+            }
+        }
+    }
+}
+
 /// The headline deliverable: a floating `IdtxWidgetPanel` rendered as a
 /// depth-tested quad among ordinary 3D gprims (floor + cube + cylinder +
 /// sphere), saved to a PNG for inspection.

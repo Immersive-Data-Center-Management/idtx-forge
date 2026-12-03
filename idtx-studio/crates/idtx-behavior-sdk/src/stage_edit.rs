@@ -37,6 +37,10 @@ pub struct AttributeConnection<'a> {
 struct SpawnPayload<'a, T: ?Sized> {
     context: &'a T,
     connections: &'a [AttributeConnection<'a>],
+    // Omitted for references so existing ABI-3 hosts remain compatible. Older
+    // hosts reject this extension explicitly instead of silently making a reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_payload: Option<bool>,
 }
 
 // ===========================================================================
@@ -149,6 +153,7 @@ fn encode_spawn_payload<T: serde::Serialize + ?Sized>(
     transform: &Transform,
     context: &T,
     connections: &[AttributeConnection<'_>],
+    as_payload: bool,
     payload: &mut [u8; crate::abi::MAX_SPAWN_PAYLOAD_BYTES],
 ) -> Result<(Xform, usize)> {
     use crate::abi::{MAX_BEHAVIOR_CONTEXT_BYTES, MAX_SPAWN_CONNECTIONS};
@@ -168,6 +173,7 @@ fn encode_spawn_payload<T: serde::Serialize + ?Sized>(
         &SpawnPayload {
             context,
             connections,
+            as_payload: as_payload.then_some(true),
         },
         payload,
     )
@@ -287,10 +293,34 @@ impl StageEdit {
     /// stage). Because the authored property is in the `idtx:widget:` namespace,
     /// the session re-hydrates the panel and re-rasterizes it the same frame —
     /// so the field's readout updates live. Target an `IdtxWidgetFieldString`
-    /// child (its `idtx:widget:value` is a `string`); the value is authored
+    /// child (its `idtx:widget:value` is a `string`), or an `IdtxWidgetButton`
+    /// (updates `idtx:widget:label` on matching hosts); the value is authored
     /// verbatim, so it carries numbers or text alike.
     pub fn set_widget_value(self, child_name: &str, value: &str) -> Result<()> {
         Self::post_set_widget_value(WireEntity::NULL, child_name, value)
+    }
+
+    /// Set the asset of an existing panel-relative `IdtxWidgetImage`. An empty
+    /// asset clears it. Authenticated HTTP images use the host's normal resolver
+    /// and exact-origin network/credential policy; tokens never belong in URLs.
+    /// Requires a matching host implementing `idtx_session_set_widget_image`.
+    pub fn set_widget_image(self, child_name: &str, image: &str) -> Result<()> {
+        if child_name.is_empty() || child_name.len() > 256 || image.len() > 4096
+            || child_name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            || image.chars().any(char::is_control)
+        {
+            return Err(ErrorCode::InvalidArgument.into());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let code = ErrorCode::from_u32(unsafe {
+            crate::__rt::idtx_session_set_widget_image(
+                0, child_name.as_ptr(), child_name.len() as u32,
+                image.as_ptr(), image.len() as u32,
+            )
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let code = ErrorCode::Ok;
+        check(code)
     }
 
     /// Spawn a registered prepared prototype with an owned typed context.
@@ -316,9 +346,28 @@ impl StageEdit {
         context: &T,
         connections: &[AttributeConnection<'_>],
     ) -> Result<crate::abi::SpawnTicket> {
+        self.spawn_asset(parent, name, prototype_id, transform, context, connections, false)
+    }
+
+    /// Create a session prim with a real USD payload arc to a registered asset.
+    /// The host resolves the prototype ID to its prepared/bundled asset path,
+    /// authors `payload` on the new prim and loads it before reporting Ready.
+    /// Uses the same bounded ticket/rollback lifecycle as `spawn_reference`.
+    /// Requires an ABI-3 host supporting the `as_payload` spawn extension.
+    pub fn spawn_payload<T: serde::Serialize + ?Sized>(
+        self, parent: Entity, name: &str, prototype_id: &str,
+        transform: &Transform, context: &T,
+    ) -> Result<crate::abi::SpawnTicket> {
+        self.spawn_asset(parent, name, prototype_id, transform, context, &[], true)
+    }
+
+    fn spawn_asset<T: serde::Serialize + ?Sized>(
+        self, parent: Entity, name: &str, prototype_id: &str,
+        transform: &Transform, context: &T, connections: &[AttributeConnection<'_>], as_payload: bool,
+    ) -> Result<crate::abi::SpawnTicket> {
         let mut payload = [0u8; crate::abi::MAX_SPAWN_PAYLOAD_BYTES];
         let (xform, n) =
-            encode_spawn_payload(name, prototype_id, transform, context, connections, &mut payload)?;
+            encode_spawn_payload(name, prototype_id, transform, context, connections, as_payload, &mut payload)?;
         #[allow(unused_mut)]
         let mut ticket = crate::abi::SpawnTicket::default();
         #[cfg(target_arch = "wasm32")]
@@ -400,7 +449,7 @@ impl StageEdit {
     ) -> Result<crate::abi::SpawnTicket> {
         let mut payload = [0u8; crate::abi::MAX_SPAWN_PAYLOAD_BYTES];
         let (xform, n) =
-            encode_spawn_payload(name, prototype_id, transform, context, connections, &mut payload)?;
+            encode_spawn_payload(name, prototype_id, transform, context, connections, false, &mut payload)?;
         let mut ticket = crate::abi::SpawnTicket::default();
         let code = ErrorCode::from_u32(unsafe {
             crate::__rt::idtx_session_spawn_reference_async(
@@ -614,6 +663,15 @@ mod tests {
         let edit = StageEdit::current();
         assert!(edit.set_widget_value("Row/Value", "42.0").is_ok());
         assert!(edit.set_widget_value("", "").is_ok());
+    }
+
+    #[test]
+    fn payload_spawn_extension_does_not_change_legacy_reference_envelopes() {
+        let mut out = [0u8; crate::abi::MAX_SPAWN_PAYLOAD_BYTES];
+        let (_, n) = encode_spawn_payload("Asset", "registered", &Transform::default(), &(), &[], false, &mut out).unwrap();
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), r#"{"context":null,"connections":[]}"#);
+        let (_, n) = encode_spawn_payload("Asset", "registered", &Transform::default(), &(), &[], true, &mut out).unwrap();
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), r#"{"context":null,"connections":[],"as_payload":true}"#);
     }
 
     // A dummy behavior type standing in for an author's type, so the native

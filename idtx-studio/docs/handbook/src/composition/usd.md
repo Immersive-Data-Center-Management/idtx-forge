@@ -133,6 +133,8 @@ def Cube "Pedestal" (
 
 `PhysicsCollisionAPI` is the applied USD token for `UsdPhysicsCollisionAPI`. Meshes can additionally apply `PhysicsMeshCollisionAPI` and set `physics:approximation`. Use analytic primitives initially. A convex hull approximation needs pre-baked `idtx:collision:hull:points` and `idtx:collision:hull:triangles`; the runtime does not generate missing hulls.
 
+Hull generation bakes the currently displayed pose, including skeleton and geom-bind transforms for skinned meshes, into the collider prim's local space. The hull remains static during skeletal animation. Regenerate older hulls baked from undeformed points to correct their alignment. Ray queries test collision extents even when they extend beyond the render bounds; resolve a leaf hit with `scene().collision_body()` to highlight the authored `IdtxCollisionBodyAPI` group's whole subtree.
+
 Physics simulation requires an actual `PhysicsScene` and a runtime built with physics. For example:
 
 ```usda

@@ -47,6 +47,12 @@ impl ProtectedDomains {
         self.mounts.iter().any(|mount| at_or_below(path, mount))
     }
 
+    /// Strict content only, excluding the host-owned mount boundary.
+    #[must_use]
+    pub fn contains_content(&self, path: &str) -> bool {
+        self.mounts.iter().any(|mount| path != mount && at_or_below(path, mount))
+    }
+
     /// A local mutation cannot modify the boundary/subtree or any ancestor
     /// capable of moving, replacing or hiding that boundary.
     #[must_use]
@@ -161,6 +167,18 @@ mod tests {
             ),
             Err(ErrorCode::ReadOnly)
         );
+        assert_eq!(
+            scope.state().post_session_edit(
+                to_wire(root),
+                SessionEditOp::SetWidgetImage { name: "Shared/Image".into(), image: "thumbnail.png".into() },
+            ),
+            Err(ErrorCode::ReadOnly),
+            "image assignment must protect the actual child destination",
+        );
+        assert!(scope.state().post_session_edit(
+            to_wire(root),
+            SessionEditOp::SetWidgetImage { name: "Local/Image".into(), image: "thumbnail.png".into() },
+        ).is_ok());
         assert!(
             scope
                 .state()

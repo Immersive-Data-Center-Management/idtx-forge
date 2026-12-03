@@ -4,6 +4,52 @@ use idtx_scene::playback::{self, ClipTransport};
 use idtx_usd::PrimId;
 use std::collections::{HashMap, HashSet};
 
+// SDK Animations::asset_on uses this reserved, non-authored transport label.
+const ASSET_TIMELINE: &str = "__idtx_asset_timeline";
+
+fn asset_targets(world: &idtx_scene::bevy_ecs::world::World, entity: idtx_scene::bevy_ecs::entity::Entity) -> Option<Vec<PrimId>> {
+    let owner = world.get::<PrimNode>(entity)?;
+    world.get::<idtx_scene::CollisionBodyComp>(entity)?;
+    // A fresh payload has PackedStageMetadata; a flattened private base after
+    // commit/rejoin has the same body/child hierarchy but no composition marker.
+    let targets: Vec<_> = world.iter_entities().filter_map(|child| child.get::<PrimNode>().filter(|node|
+            node.parent == Some(owner.prim) && node.state.active && node.state.loaded).map(|node| node.prim)).collect();
+    (!targets.is_empty()).then_some(targets)
+}
+
+pub(super) fn shared_asset_playback(world: &idtx_scene::bevy_ecs::world::World,
+    entity: idtx_scene::bevy_ecs::entity::Entity, clip: &str) -> bool {
+    clip == ASSET_TIMELINE && world.get::<PrimNode>(entity).is_some_and(|node|
+        world.get_resource::<idtx_behavior::domains::ProtectedDomains>()
+            .is_some_and(|domains| domains.contains_content(&node.path))) && asset_targets(world, entity).is_some()
+}
+
+fn asset_timeline(world: &idtx_scene::bevy_ecs::world::World, entity: idtx_scene::bevy_ecs::entity::Entity) -> Option<ClipPlayhead> {
+    let targets = asset_targets(world, entity)?;
+    let roots: Vec<_> = world.iter_entities().filter_map(|e| e.get::<PrimNode>()
+        .filter(|node| targets.contains(&node.prim)).map(|node| node.path.as_str())).collect();
+    let mut start = f64::INFINITY;
+    let mut end = f64::NEG_INFINITY;
+    for e in world.iter_entities() {
+        if !e.get::<PrimNode>().is_some_and(|node| roots.iter().any(|root| playback::within(&node.path, root))) { continue; }
+        if let Some(animation) = e.get::<idtx_scene::AnimatedAttribute>() {
+            for track in &animation.tracks {
+                if track.start_time_code.is_finite() && track.end_time_code.is_finite() && track.end_time_code > track.start_time_code {
+                    start = start.min(track.start_time_code); end = end.max(track.end_time_code);
+                }
+            }
+        }
+    }
+    if !start.is_finite() || !end.is_finite() || end <= start { return None; }
+    if let Some(head) = world.get::<AnimClipPlayer>(entity).and_then(|player| player.playhead(ASSET_TIMELINE)) {
+        if head.declaration.is_none() && head.targets == targets && head.start_time_code == start && head.end_time_code == end {
+            return Some(head.clone());
+        }
+    }
+    let rate = world.iter_entities().find_map(|e| e.get::<idtx_scene::StagePlayback>().map(|clock| clock.time_codes_per_second)).unwrap_or(24.0);
+    Some(ClipPlayhead::new(ASSET_TIMELINE, start, end, rate).with_targets(targets).following())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct AnimationSamplingCache {
     revision: Option<(u64, idtx_usd::StageRevision)>,
@@ -22,6 +68,13 @@ struct TargetSampling {
     transforms_only: bool,
     poses_only: bool,
     animated_placement: bool,
+}
+
+#[cfg(feature = "collision-bvh")]
+pub(super) fn collision_prims(projection: &idtx_usd::ViewportProjection) -> impl Iterator<Item = PrimId> + '_ {
+    projection.transforms.iter().map(|r| r.prim)
+        .chain(projection.bounds.iter().map(|r| r.prim))
+        .chain(projection.skeleton_poses.iter().map(|r| r.skeleton))
 }
 
 #[cfg(all(test, feature = "authoring"))]
@@ -64,12 +117,20 @@ fn apply_command_inner(world: &mut idtx_scene::bevy_ecs::world::World, service: 
     cmd: &PlaybackCommand) -> Result<(), String> {
     let entity = idtx_scene::bevy_ecs::entity::Entity::try_from_bits(cmd.target.to_bits())
         .ok_or("invalid animation target")?;
+    if cmd.clip == ASSET_TIMELINE {
+        let head = asset_timeline(world, entity).ok_or("asset has no playable composed timeline")?;
+        if world.get::<AnimClipPlayer>(entity).is_none() { world.entity_mut(entity).insert(AnimClipPlayer::new()); }
+        world.get_mut::<AnimClipPlayer>(entity).expect("asset player").set_playhead(head);
+    }
     let candidate = world.get::<AnimClipPlayer>(entity).and_then(|p| p.playhead(&cmd.clip))
         .ok_or_else(|| format!("missing animation player/clip {} on {:?}", cmd.clip, cmd.target))?;
     if world.get_resource::<idtx_behavior::domains::ProtectedDomains>().is_some_and(|domains| {
         world.get::<PrimNode>(entity).is_some_and(|node| domains.blocks_mutation(&node.path))
             || candidate.targets.iter().any(|prim| service.path_for(*prim).is_some_and(|path| domains.blocks_mutation(path)))
-    }) { return Err("animation cannot modify an embedded mount or shared content".to_owned()); }
+    }) && !(shared_asset_playback(world, entity, &cmd.clip) && candidate.declaration.is_none()
+        && asset_targets(world, entity).as_ref() == Some(&candidate.targets)) {
+        return Err("animation cannot modify an embedded mount or shared content".to_owned());
+    }
     if matches!(cmd.kind, PlaybackCommandKind::Play | PlaybackCommandKind::Pause | PlaybackCommandKind::Seek) {
         if let Some(declaration) = &candidate.declaration {
             service.prepare_animation_clip(declaration).map_err(|e| e.to_string())?;
@@ -81,7 +142,9 @@ fn apply_command_inner(world: &mut idtx_scene::bevy_ecs::world::World, service: 
 pub(super) fn status_json(world: &idtx_scene::bevy_ecs::world::World,
     entity: idtx_scene::bevy_ecs::entity::Entity, label: &str) -> Option<Vec<u8>>
 {
-    let head = world.get::<AnimClipPlayer>(entity)?.playhead(label)?;
+    let asset;
+    let head = if label == ASSET_TIMELINE { asset = asset_timeline(world, entity)?; &asset }
+        else { world.get::<AnimClipPlayer>(entity)?.playhead(label)? };
     let declaration = head.declaration.as_ref();
     let state = if !head.error.is_empty() { "invalid" } else if !head.independent { "following" }
         else if head.playing { "playing" } else if head.completed { "completed" }
@@ -142,10 +205,12 @@ impl StudioSession {
                 .any(|parent| *root != parent && playback::within(root, parent))) };
         let world = self.hydrator.world();
         let mut seen = HashSet::new();
+        let mut has_skeleton = false;
         for root in roots {
             for entity in self.hydrator.subtree_entities(root) {
                 let Some(node) = world.get::<PrimNode>(entity) else { continue };
                 if !seen.insert(node.prim) { continue; }
+                has_skeleton |= world.get::<idtx_scene::SkeletonPoseComp>(entity).is_some();
                 info.transforms_only &= world.get::<idtx_scene::SkeletonPoseComp>(entity).is_none()
                     && world.get::<idtx_scene::CurveComp>(entity).is_none()
                     && world.get::<idtx_scene::AnimatedAttribute>(entity).is_none_or(|a| a.tracks.iter().all(|t|
@@ -153,9 +218,20 @@ impl StudioSession {
                 info.poses_only &= world.get::<idtx_scene::SkinBindingComp>(entity)
                     .is_none_or(|s| s.record.execution == idtx_usd::SkinningExecution::GpuClassicLinear)
                     && world.get::<idtx_scene::AnimatedAttribute>(entity).is_none_or(|a| a.tracks.iter().all(|t|
-                        matches!(&t.target, idtx_scene::TrackTarget::Attribute { attr_name } if matches!(attr_name.as_str(), "rotations" | "translations" | "scales" | "extent"))));
+                        match &t.target {
+                            idtx_scene::TrackTarget::Attribute { attr_name } => match attr_name.as_str() {
+                                "rotations" | "translations" | "scales" => node.type_name == "SkelAnimation",
+                                "extent" => node.type_name == "SkelRoot" || world.get::<idtx_scene::SkinBindingComp>(entity).is_some(),
+                                _ => false,
+                            },
+                            _ => false,
+                        }));
             }
         }
+        // A timeline can use the skeleton's existing USD animation binding; an
+        // explicit clip source is only a source-selection override. Require an
+        // actual skeleton so an extent-only rigid target is not misclassified.
+        info.poses_only &= has_skeleton;
         let info = std::sync::Arc::new(info);
         self.animation_sampling.targets.insert(targets.to_vec(), info.clone());
         info
@@ -300,6 +376,8 @@ impl StudioSession {
                 tracing::warn!(%error, "animation autoplay failed");
             }
         }
+        #[cfg(feature = "collision-bvh")]
+        let mut collision_scope = HashSet::new();
         let restore = self.hydrator.world_mut().get_resource_mut::<playback::ClipRestoreTargets>()
             .map(|mut r| std::mem::take(&mut r.0)).unwrap_or_default();
         let mut restore: Vec<_> = restore.into_iter().filter(|id| self.service.path_for(*id)
@@ -311,6 +389,8 @@ impl StudioSession {
             let mut projection = self.service.sample_viewport_roots(tc, &restore)?;
             projection.exclude_prims(&self.clip_owned_prims());
             self.hydrator.apply_animation_projection(&projection)?;
+            #[cfg(feature = "collision-bvh")]
+            collision_scope.extend(collision_prims(&projection));
             self.snapshot_dirty = true;
         }
         let world = self.hydrator.world_mut();
@@ -335,7 +415,9 @@ impl StudioSession {
         for (entity, head) in requests {
             if self.hydrator.world().get_resource::<idtx_behavior::domains::ProtectedDomains>()
                 .is_some_and(|domains| head.targets.iter().any(|prim| self.service.path_for(*prim)
-                    .is_some_and(|path| domains.blocks_mutation(path)))) {
+                    .is_some_and(|path| domains.blocks_mutation(path))))
+                && !(shared_asset_playback(self.hydrator.world(), entity, &head.clip)
+                    && head.declaration.is_none() && asset_targets(self.hydrator.world(), entity).as_ref() == Some(&head.targets)) {
                 if let Some(mut player) = self.hydrator.world_mut().get_mut::<AnimClipPlayer>(entity)
                     && let Some(current) = player.playhead_mut(&head.clip) { current.release(); }
                 continue;
@@ -344,7 +426,7 @@ impl StudioSession {
             if !head.sample_pending() && !(head.last_placement_time_code != placement_tc && info.animated_placement) { continue; }
             let transforms_only = !head.needs_initial_sample && head.declaration.as_ref().is_some_and(|d| d.source.is_empty())
                 && info.transforms_only;
-            let poses_only = !head.needs_initial_sample && head.declaration.as_ref().is_some_and(|d| !d.source.is_empty())
+            let poses_only = !head.needs_initial_sample && head.declaration.is_some()
                 && info.poses_only;
             let sample = if let Some(d) = &head.declaration {
                 if transforms_only { self.service.sample_animation_clip_transforms(d, head.current_time_code, placement_tc) }
@@ -352,6 +434,8 @@ impl StudioSession {
             } else { self.service.sample_viewport_roots(head.current_time_code, &head.targets) };
             match sample {
                 Ok(projection) => {
+                    #[cfg(feature = "collision-bvh")]
+                    collision_scope.extend(collision_prims(&projection));
                     for diagnostic in &projection.diagnostics {
                         if !self.diagnostics.contains(diagnostic) {
                             tracing::warn!(clip = %head.clip, %diagnostic, "native animation diagnostic");
@@ -364,11 +448,23 @@ impl StudioSession {
                         self.merge_transform_patches(patches);
                         if self.last_snapshot.is_none() { self.snapshot_dirty = true; }
                     } else if poses_only {
+                        // Placement can move rigid children alongside the skeleton.
+                        // GPU-skinned render meshes already carry world space in
+                        // their palette; only their ECS transforms need updating.
+                        let mut patches = self.hydrator.apply_transform_samples(&projection.transforms)?;
+                        patches.retain(|(path, _)| self.hydrator.entity_for_path(path)
+                            .and_then(|e| self.hydrator.world().get::<idtx_scene::SkinBindingComp>(e))
+                            .is_none_or(|skin| skin.record.execution != idtx_usd::SkinningExecution::GpuClassicLinear));
+                        self.merge_transform_patches(patches);
                         self.hydrator.apply_skeleton_poses(&projection)?;
                         self.snapshot_dirty |= self.hydrator.apply_animation_visibility(&projection)?;
                         if self.last_snapshot.is_some() { self.snapshot_skeleton_dirty = true; } else { self.snapshot_dirty = true; }
                     } else {
                         self.hydrator.apply_animation_projection(&projection)?;
+                        // Source selection can change the execution mode (e.g.
+                        // GPU linear -> CPU/rest fallback). Classify the sampled
+                        // binding on the next frame, not the previous source.
+                        self.animation_sampling.targets.remove(&head.targets);
                         self.snapshot_dirty = true;
                         self.snapshot_transform_patches = None;
                     }
@@ -390,6 +486,10 @@ impl StudioSession {
                 }
             }
         }
+        // Each clip has updated its own bounds. Refit their union once, including
+        // rigid accessories whose placement rode a palette-only sample.
+        #[cfg(feature = "collision-bvh")]
+        self.refit_animation_collision_bvh(&collision_scope);
         if let Some(mut events) = self.hydrator.world_mut().get_resource_mut::<playback::ClipEvents>() {
             let pending = std::mem::take(&mut events.0);
             for event in pending {

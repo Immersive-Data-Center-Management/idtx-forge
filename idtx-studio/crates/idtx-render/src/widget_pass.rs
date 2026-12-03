@@ -857,8 +857,22 @@ impl WidgetRenderer {
             panels.iter().map(|p| p.prim_path.as_str()).collect();
         self.cache.retain(|k, _| live.contains(k.as_str()));
 
+        // Panels alpha-blend without writing depth. ECS/extraction order can
+        // otherwise paint a distant panel over a nearby one. Camera-local +Z
+        // points back toward the viewer; ascending depth paints far to near.
+        // Translation cancels in comparisons, and the shared widget camera
+        // keeps the ordering consistent across stereo views. Resolve ties by
+        // prim path so equal-depth panels do not flicker with extraction order.
+        let camera_back = cam_right.cross(cam_up);
+        let mut sorted: Vec<_> = panels.iter().collect();
+        sorted.sort_by(|a, b| {
+            let a_depth = camera_back.dot(a.world_matrix.w_axis.truncate());
+            let b_depth = camera_back.dot(b.world_matrix.w_axis.truncate());
+            a_depth.total_cmp(&b_depth).then_with(|| a.prim_path.cmp(&b.prim_path))
+        });
+
         let mut draws = Vec::with_capacity(panels.len());
-        for panel in panels {
+        for panel in sorted {
             // HUD-space panels are screen-space overlays; the compositing path for
             // them is not implemented. Rendering them here would depth-test and
             // transform them as world geometry (wrong semantics), so skip anything

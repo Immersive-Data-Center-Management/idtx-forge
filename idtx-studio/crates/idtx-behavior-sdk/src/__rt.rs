@@ -157,6 +157,15 @@ unsafe extern "C" {
         value_len: u32,
     ) -> u32;
 
+    // Assign an asset to an existing IdtxWidgetImage (capability: stage_edit).
+    pub fn idtx_session_set_widget_image(
+        target: u64,
+        name_ptr: *const u8,
+        name_len: u32,
+        image_ptr: *const u8,
+        image_len: u32,
+    ) -> u32;
+
     // scene query
     pub fn idtx_entity_find(path_ptr: *const u8, path_len: u32, out_ptr: *mut u8) -> u32;
     pub fn idtx_entity_parent(entity: u64, out_ptr: *mut u8) -> u32;

@@ -799,7 +799,12 @@ impl HostState {
         if clip.is_empty() || clip.len() > 256 || !value.is_finite() {
             return Err(ErrorCode::InvalidArgument);
         }
-        self.authorize_local_mutation(target, None)?;
+        if let Err(error) = self.authorize_local_mutation(target, None) {
+            let world = self.world().ok_or(ErrorCode::NotFound)?;
+            let entity = resolve_live(world, if target.is_null() { self.self_entity } else { target })?;
+            if !self.capabilities.multiplayer || !self.scene_backend.as_ref()
+                .is_some_and(|backend| backend.shared_asset_playback(world, entity, &clip)) { return Err(error); }
+        }
         self.playback.post(target, clip, kind, value)
     }
 
@@ -836,7 +841,8 @@ impl HostState {
         }
         let child = match &op {
             SessionEditOp::DefinePrim { name, .. } | SessionEditOp::SpawnReference { name, .. }
-            | SessionEditOp::AttachHud { name, .. } | SessionEditOp::SetWidgetValue { name, .. } => Some(name.as_str()),
+            | SessionEditOp::AttachHud { name, .. } | SessionEditOp::SetWidgetValue { name, .. }
+            | SessionEditOp::SetWidgetImage { name, .. } => Some(name.as_str()),
             _ => None,
         };
         self.authorize_local_mutation(target, child)?;
@@ -1015,6 +1021,16 @@ impl HostState {
         connections: Vec<crate::AttributeConnection>,
         wants_callback: bool,
     ) -> Result<idtx_behavior_abi::SpawnTicket, ErrorCode> {
+        self.post_asset_spawn(parent, name, prototype_id, transform, context_json, connections, wants_callback, false)
+    }
+
+    /// Shared validated reference/payload request path. Both compose only a
+    /// registered asset and retain identical quotas, ownership and readiness.
+    pub fn post_asset_spawn(
+        &mut self, parent: WireEntity, name: String, prototype_id: String,
+        transform: Xform, context_json: String, connections: Vec<crate::AttributeConnection>,
+        wants_callback: bool, as_payload: bool,
+    ) -> Result<idtx_behavior_abi::SpawnTicket, ErrorCode> {
         if !self.capabilities.stage_edit {
             return Err(ErrorCode::CapabilityDenied);
         }
@@ -1046,6 +1062,7 @@ impl HostState {
             SessionEditOp::SpawnReference {
                 ticket,
                 generation: self.spawn_generation,
+                as_payload,
                 name,
                 prototype_id,
                 transform,

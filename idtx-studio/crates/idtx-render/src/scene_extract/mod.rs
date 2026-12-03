@@ -35,6 +35,8 @@ pub use point_instancer::PointInstancerBatch;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod axis_tests;
 
 pub use camera::RenderCameraDesc;
 pub use light::{RenderLightDesc, RenderLightKind, blackbody_to_linear_rgb};
