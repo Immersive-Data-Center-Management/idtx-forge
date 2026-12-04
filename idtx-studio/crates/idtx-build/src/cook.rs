@@ -382,6 +382,8 @@ impl CookTarget {
 /// A validated behavior module collected into the payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BehaviorArtifact {
+    /// Additive imports require matched native resources even when ABI stays 3.
+    pub required_native_features: Vec<String>,
     /// Absolute source path of the discovered `.wasm` module.
     pub source: PathBuf,
     /// Path inside the payload, relative to its root (`behaviors/<file>.wasm`).
@@ -537,6 +539,7 @@ pub struct CookPlan {
     /// verbatim into the emitted `run.toml` so the packaged runtime enforces the
     /// same allow-list as the project author configured.
     pub network: NetworkConfig,
+    pub audio: idtx_runtime_manifest::AudioConfig,
     /// Behavior host per-instance work-budget overrides from the project's
     /// `[behavior.limits]` section — stamped into the emitted `run.toml` so the
     /// packaged runtime applies the same caps the author configured.
@@ -660,6 +663,7 @@ impl CookPlan {
             player,
             entry_override: None,
             loose_levels: project.manifest().build.loose_levels,
+            audio: project.manifest().audio.clone(),
             network: {
                 let n = &project.manifest().network;
                 NetworkConfig {
@@ -721,6 +725,9 @@ impl CookPlan {
         // build-time signal. Egress disabled → no `remote` requirement is added.
         if self.network.allow {
             features.push("remote".to_string());
+        }
+        if self.audio.enabled() {
+            features.extend(["audio".into(), "media-v1".into()]);
         }
         features.sort();
         features.dedup();
@@ -1156,7 +1163,15 @@ fn cook_staged(plan: &CookPlan, excluded: &[PathBuf]) -> Result<CookReport, Cook
     };
 
     // 4. Record configuration; the complete inventory is hashed after staging.
-    let features = plan.cooked_features();
+    plan.audio.validate().map_err(CookError::RuntimeMetadata)?;
+    let mut features = plan.cooked_features();
+    for behavior in &behaviors {
+        if behavior.required_native_features.iter().any(|f| f == "audio") && !plan.audio.enabled() {
+            return Err(CookError::RuntimeMetadata(format!("{} uses audio but the project [audio] capabilities are disabled", behavior.source.display())));
+        }
+        features.extend(behavior.required_native_features.iter().cloned());
+    }
+    features.sort(); features.dedup();
     let abi_version = idtx_behavior::ABI_VERSION;
 
     // 5. Emit the stamped schema-v2 manifest.
@@ -1206,6 +1221,7 @@ fn cook_staged(plan: &CookPlan, excluded: &[PathBuf]) -> Result<CookReport, Cook
             network
         })
         .with_behavior(plan.behavior.clone())
+        .with_audio(plan.audio.clone())
         .with_stamp(BuildStamp {
             content_hash: None,
             target: Some(plan.target.label.clone()),
@@ -1698,6 +1714,8 @@ fn collect_behaviors(
         // on the stage as `IdtxBehaviorAPI` schema attributes — there is no
         // sidecar `idtx.toml` to colocate.
         artifacts.push(BehaviorArtifact {
+            required_native_features: idtx_behavior::analyze::native_features_for_imports(module.imports()
+                .filter(|i| i.module() == "idtx").map(|i| i.name().to_owned())),
             source,
             payload_rel: PathBuf::from(PAYLOAD_BEHAVIORS_DIR).join(&file_name),
             hash,

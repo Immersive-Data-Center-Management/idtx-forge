@@ -26,6 +26,7 @@
 pub mod mass;
 pub mod scene;
 pub mod shape;
+pub mod scaling;
 pub mod transform;
 
 use std::collections::HashMap;
@@ -36,6 +37,7 @@ use rapier3d::prelude::*;
 pub use mass::{default_density_in_stage_units, ColliderMass, MassSpec};
 pub use scene::{SceneParams, UpAxis, resolve_gravity};
 pub use shape::{Axis, PhysicsShape};
+pub use scaling::{ScaleError, scale_shape};
 pub use transform::{compound_part_pose, decompose, world_to_local};
 
 /// Stable key for a physics body, mirroring the caller's `PrimId`/`Entity`
@@ -325,7 +327,7 @@ impl PhysicsWorld {
     ) -> bool {
         self.remove_body(key);
 
-        let decomposed = decompose(desc.world);
+        let Ok(decomposed) = transform::checked_decompose(desc.world) else { return false; };
         let pose = decomposed.pose;
 
         // First pass: resolve each collider's shape + body-local pose, dropping
@@ -520,6 +522,27 @@ impl PhysicsWorld {
         if let Some(body) = self.rigid_bodies.get_mut(handle) {
             body.set_next_kinematic_position(decompose(world).pose);
         }
+    }
+
+    /// Reconciled authored pose, including scale retained for solver write-back.
+    /// Collider dimensions must already correspond to this same scale.
+    pub fn set_body_pose(&mut self, key: PhysicsKey, world: Mat4) -> bool {
+        let Ok(decomposed) = transform::checked_decompose(world) else { return false };
+        let Some(record) = self.bodies.get_mut(&key) else { return false };
+        record.scale = decomposed.scale;
+        if let Some(body) = self.rigid_bodies.get_mut(record.handle) {
+            let current = body.position();
+            if current.translation.abs_diff_eq(decomposed.pose.translation, 1e-6)
+                && (current.rotation.abs_diff_eq(decomposed.pose.rotation, 1e-6)
+                    || current.rotation.abs_diff_eq(-decomposed.pose.rotation, 1e-6)) { return false; }
+            body.set_position(decomposed.pose, true);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_body_scale(&mut self, key: PhysicsKey, scale: Vec3) {
+        if scale.is_finite() && let Some(record) = self.bodies.get_mut(&key) { record.scale = scale; }
     }
 
     /// Advance by a rendered-frame delta using a fixed-timestep accumulator,

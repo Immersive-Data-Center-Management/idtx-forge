@@ -51,6 +51,8 @@ enum Lifecycle {
 
 /// A live behavior instance bound to one entity.
 struct LiveInstance {
+    audio_revision: u64,
+    media_restart: bool,
     initial_stage_events: VecDeque<StageEvent>,
     stage_initialized: bool,
     id: u64,
@@ -138,11 +140,20 @@ pub struct InstanceKey {
 
 /// Top-level WASM behavior host.
 pub struct BehaviorHost {
+    media_service: idtx_media::MediaService,
+    media_workers: Arc<crate::media_worker::Workers>,
+    media_limits: idtx_media::Limits,
+    media_network_policy: Arc<idtx_net_guard::NetworkPolicy>,
+    audio_input_allowed: bool,
+    audio_output_allowed: bool,
+    audio_round: usize,
+    audio_callback_ns: u64,
+    external_media_budget: bool,
     spawn_generation: u64,
     experience_state: crate::ExperienceState,
     engine: Engine,
     /// Compiled modules keyed by uuid.
-    modules: HashMap<String, CompiledModule>,
+    modules: HashMap<String, Arc<CompiledModule>>,
     /// Live instances keyed by (entity, uuid).
     instances: HashMap<InstanceKey, LiveInstance>,
     instance_order: BTreeMap<u64, InstanceKey>,
@@ -284,6 +295,15 @@ impl BehaviorHost {
         let work_budget =
             QueueBudget::new(limits.work.host_queue_items, limits.work.host_queue_bytes);
         Self {
+            media_service: idtx_media::MediaService::global(),
+            media_workers: crate::media_worker::Workers::global(),
+            media_limits: idtx_media::Limits::default(),
+            media_network_policy: Arc::new(idtx_net_guard::NetworkPolicy::denied()),
+            audio_input_allowed: true,
+            audio_output_allowed: true,
+            audio_round: 0,
+            audio_callback_ns: 0,
+            external_media_budget: false,
             engine,
             spawn_generation: 1,
             experience_state: crate::ExperienceState::default(),
@@ -425,7 +445,20 @@ impl BehaviorHost {
     /// gate `OpenExec` REST datasources use. The session wires it from its
     /// `[network]` config (see `StudioSession::set_exec_network_policy`).
     pub fn set_network_policy(&mut self, policy: idtx_net_guard::NetworkPolicy) {
+        self.media_network_policy = Arc::new(policy.clone());
         self.network_policy = policy;
+    }
+
+    /// Project envelope, independent of the per-behavior grants. Set before attach.
+    pub fn configure_audio(&mut self, input: bool, output: bool, limits: idtx_media::Limits) {
+        self.external_media_budget = true;
+        self.audio_input_allowed = input;
+        self.audio_output_allowed = output;
+        self.media_limits = limits;
+    }
+
+    pub fn audio_handoff_metrics(&self) -> idtx_media::HandoffMetrics {
+        self.media_service.metrics()
     }
 
     /// Credential destinations authorized for guest `auth_write`, independent
@@ -451,7 +484,7 @@ impl BehaviorHost {
     ) -> Result<String, ModuleError> {
         let uuid = manifest.uuid.clone();
         let compiled = CompiledModule::compile(&self.engine, wasm_bytes, manifest)?;
-        self.modules.insert(uuid.clone(), compiled);
+        self.modules.insert(uuid.clone(), Arc::new(compiled));
         Ok(uuid)
     }
 
@@ -593,6 +626,7 @@ impl BehaviorHost {
             let data = live.store.data_mut();
             data.spawn_generation = generation;
             if changed {
+                if let Some(media) = &data.media { media.retire(); }
                 data.clear_spawn_completions();
                 data.cancel_pending_edits();
                 data.multiplayer.clear();
@@ -701,6 +735,11 @@ impl BehaviorHost {
             .get(uuid)
             .ok_or_else(|| ModuleError::LinkFailed(format!("no module {uuid}")))?;
 
+        if (module.manifest.capabilities.audio_input && !self.audio_input_allowed)
+            || (module.manifest.capabilities.audio_output && !self.audio_output_allowed) {
+            return Err(ModuleError::LinkFailed("audio grant requires the corresponding project [audio] capability".into()));
+        }
+
         let mut state = HostState::with_work(
             module.manifest.capabilities,
             self_entity,
@@ -714,7 +753,7 @@ impl BehaviorHost {
         // Scene-query backend (raycast / arc-cast / prim-type query), shared by
         // every instance; cheap `Arc` clone.
         state.scene_backend.clone_from(&self.scene_backend);
-        state.behavior_context = context.map(str::to_owned);
+        state.behavior_context = context.map(Arc::<str>::from);
         state.spawn_generation = self.spawn_generation;
         // Shared widget-interaction state (registry + markers + pending), so a
         // panel behavior's `register` and a pointer behavior's `handle` see one
@@ -732,6 +771,20 @@ impl BehaviorHost {
         state.camera_transform = self.camera_transform;
         state.xr_snapshot = self.xr_snapshot.clone();
         state.xr_recenter = self.xr_recenter;
+        if module.hooks.on_media || module.module.imports().any(|i| i.module() == "idtx" &&
+            ["idtx_audio_", "idtx_buffer_", "idtx_processing_", "idtx_media_", "idtx_socket_", "idtx_http_buffer_"].iter().any(|p| i.name().starts_with(p))) {
+            let media = self.media_service.register_shared(self.media_network_policy.clone(), self.media_limits)
+                .map_err(|_| ModuleError::HostLimit("media owners"))?;
+            if module.hooks.on_media {
+                if self.media_workers.prepare(crate::media_worker::Spec {
+                    module: module.clone(), client: media.clone(), context: state.behavior_context.clone(), limits: self.limits,
+                }).is_err() {
+                    media.retire();
+                    return Err(ModuleError::HostLimit("media worker preparation"));
+                }
+            } else { media.set_processing_state(idtx_behavior_abi::media::FAILED); }
+            state.media = Some(media);
+        }
         // Seed the action-id resolution table from the router's map for
         // every action the manifest declares.
         for decl in &module.manifest.inputs {
@@ -751,6 +804,8 @@ impl BehaviorHost {
         }
         self.pending_deliveries.retain(|p| !p.delivery.cancelled());
         let mut live = LiveInstance {
+            audio_revision: 0,
+            media_restart: false,
             initial_stage_events: VecDeque::new(),
             stage_initialized: false,
             id,
@@ -1197,6 +1252,8 @@ impl BehaviorHost {
     ///
     /// Panics if an internal callback clears the active HTTP completion context.
     pub fn run_frame(&mut self, world: &mut World, dt: f32, play: PlayState) {
+        if !self.external_media_budget { self.media_service.begin_frame(); }
+        self.audio_callback_ns = 0;
         let mut budget = DispatchBudget::new(self.limits.work);
         self.retire_missing_entities(world, &mut budget);
         // Seed shared frame state into each store's HostState.
@@ -1239,6 +1296,18 @@ impl BehaviorHost {
             }
             live.yielded = false;
             let data = live.store.data_mut();
+            if play == PlayState::Playing && live.media_restart && data.media.as_ref().is_some_and(|m| !m.alive()) {
+                if let Ok(media) = self.media_service.register_shared(self.media_network_policy.clone(), self.media_limits) {
+                    let prepared = if let Some(module) = self.modules.get(&live.uuid) && module.hooks.on_media {
+                        self.media_workers.prepare(crate::media_worker::Spec { module: module.clone(),
+                            client: media.clone(), context: data.behavior_context.clone(), limits: self.limits })
+                    } else { media.set_processing_state(idtx_behavior_abi::media::FAILED); Ok(()) };
+                    if prepared.is_ok() {
+                        data.media = Some(media);
+                        live.media_restart = false;
+                    } else { media.retire(); live.yielded = true; }
+                } else { live.yielded = true; }
+            }
             data.delta_seconds = dt;
             data.time_code = time_code;
             data.input = input.clone();
@@ -1314,6 +1383,7 @@ impl BehaviorHost {
                 _ => self.update_instances(world, &keys, dt, play, &input_events, &mut budget),
             }
         }
+        self.deliver_audio(world, &keys, &mut budget);
 
         // Move this frame's event prefix into bounded, reservation-owning
         // continuations. Events posted by these handlers wait for a later sweep.
@@ -1348,6 +1418,32 @@ impl BehaviorHost {
         self.deliver_pending(world, &mut budget);
         self.frame_exhausted = budget.exhausted() || self.capture_exhausted;
         self.finish_dispatch(&budget);
+    }
+
+    fn deliver_audio(&mut self, world: &mut World, keys: &[InstanceKey], budget: &mut DispatchBudget) {
+        if keys.is_empty() { return; }
+        let before = self.media_service.metrics().native_ns;
+        let period = self.instances.values().next().map_or(1.0 / 90.0, |l| f64::from(l.store.data().delta_seconds));
+        let ceiling = ((period.max(0.0) * 0.01 * 1e9) as u64).min(100_000);
+        let start = std::time::Instant::now();
+        let mut slice = budget.audio_slice(std::time::Duration::from_nanos(ceiling.saturating_sub(before)));
+        let limits = Limits { hook_fuel: 2_000, hook_budget: std::time::Duration::from_micros(50), ..self.limits };
+        // Fixed visits and rotating first recipient; no allocation or backlog replay.
+        for offset in 0..keys.len().min(16) {
+            if slice.exhausted() { break; }
+            let key = &keys[(self.audio_round + offset) % keys.len()];
+            let Some(live) = self.instances.get_mut(key) else { continue };
+            let Some(media) = &live.store.data().media else { continue };
+            let revision = media.revision();
+            if revision == live.audio_revision || !media.alive() { continue; }
+            let result = Self::call_noarg(live, world, limits, &mut slice, "_idtx_on_audio");
+            if result != HookCall::Deferred { live.audio_revision = revision; }
+        }
+        self.audio_round = (self.audio_round + 1) % keys.len();
+        let imported = self.media_service.metrics().native_ns.saturating_sub(before);
+        self.audio_callback_ns = (start.elapsed().as_nanos() as u64).saturating_sub(imported);
+        self.media_service.record_callback_ns(self.audio_callback_ns);
+        budget.return_unused(slice);
     }
 
     fn update_instances(
@@ -1674,6 +1770,12 @@ impl BehaviorHost {
     /// silent no-op. The raw [`StageEvent::as_u32`] code is passed as the
     /// single `u32` argument.
     pub fn dispatch_stage_event(&mut self, world: &mut World, event: StageEvent) {
+        for live in self.instances.values_mut() {
+            if matches!(event, StageEvent::PlayStop | StageEvent::Unloading) {
+                live.media_restart = false;
+                if let Some(media) = &live.store.data().media { media.retire(); }
+            } else if event == StageEvent::PlayStart { live.media_restart = true; }
+        }
         let limits = self.limits;
         let mut budget = DispatchBudget::new(limits.work);
         self.retire_missing_entities(world, &mut budget);
@@ -1758,6 +1860,7 @@ impl BehaviorHost {
         if live.lifecycle != Lifecycle::Started {
             return;
         }
+        if let Some(media) = &live.store.data().media { media.retire(); }
         if Self::call_noarg(live, world, limits, budget, "_idtx_on_stop") != HookCall::Deferred {
             live.lifecycle = Lifecycle::Attached;
         }

@@ -28,6 +28,7 @@
 - [Find an API](reference/sdk-overview.md)
 - [Experience authoring contract for coding agents](reference/agent-guide.md)
 - [Public API reference and code examples](reference/behavior-sdk.md)
+- [Audio, buffers and isolated processing](reference/audio.md)
 - [Host contracts, capabilities and limits](reference/behavior-host.md)
 - [Widget authoring and pointer ownership](reference/widgets.md)
 

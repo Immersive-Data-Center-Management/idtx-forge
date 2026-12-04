@@ -146,6 +146,7 @@ pub fn resolve_with(
     // `--allow-host`) merges over this in `main`.
     let (allow_network, allowed_hosts) = manifest.network_policy();
     cfg.exec_allow_network = allow_network;
+    cfg.audio = manifest.audio.clone();
     cfg.exec_allowed_hosts = allowed_hosts;
     cfg.private_hosts = manifest.network.private_hosts.clone();
     cfg.auth_origins = manifest.network.auth_origins.clone();

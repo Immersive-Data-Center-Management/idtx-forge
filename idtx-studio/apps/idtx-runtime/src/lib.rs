@@ -28,8 +28,22 @@
 #[cfg(any(target_os = "android", target_os = "visionos"))]
 mod build_info;
 
+#[cfg(all(target_os = "visionos", feature = "visionos-immersive"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn idtx_visionos_audio_lifecycle(reason: u32, suspended: bool) {
+    if matches!(reason, 1 | 2) { idtx_behavior::media_platform::set_reason(reason, suspended); }
+}
+
 #[cfg(target_os = "android")]
 use android_activity::AndroidApp;
+
+// Export from the final cdylib, so archive dead-stripping cannot remove the JNI
+// entry referenced only by Java. The JNI environment/class are opaque here.
+#[cfg(all(target_os = "android", feature = "audio"))]
+#[unsafe(export_name = "Java_com_idtx_runtime_MediaActivity_idtxAudioLifecycle")]
+pub extern "system" fn idtx_android_audio_lifecycle(
+    _env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void, suspended: u8,
+) { idtx_runtime_core::set_audio_lifecycle(2, suspended != 0); }
 
 /// `NativeActivity` entry point for the Quest build.
 ///
@@ -417,7 +431,10 @@ mod visionos_immersive {
             // SAFETY: called serially by the same Swift owner after submission.
             unsafe {
                 if elapsed_ns == 0 { (*session).frame_metrics.reset_pacing(); }
-                else { (*session).frame_metrics.record_external(elapsed_ns); }
+                else {
+                    (*session).frame_metrics.record_external(elapsed_ns);
+                    idtx_behavior::MediaService::global().record_external_frame(elapsed_ns);
+                }
             }
         }
         #[cfg(not(feature = "metrics"))]
@@ -656,6 +673,8 @@ mod visionos_immersive {
         if session.is_null() || frame.is_null() {
             return 1;
         }
+        #[cfg(not(feature = "metrics"))]
+        let _audio_frame = idtx_behavior::MediaService::global().frame_scope();
         // SAFETY: caller contract — both pointers are live for the call and the
         // session handle is used only from this thread (so a &mut is unique).
         let session = unsafe { &mut *session };
@@ -692,6 +711,11 @@ mod visionos_immersive {
 
     /// Bring up wgpu-on-Metal, open the stage, and attach Pulley behaviors.
     fn build_session(path: &str, mtl_device: *mut c_void) -> Result<VisionosSession, String> {
+        #[cfg(feature = "metrics")]
+        {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            idtx_behavior::MediaService::configure_trace(std::env::temp_dir().join(format!("idtx-audio-frame-{stamp}.jsonl")));
+        }
         diag(&format!("build_session start, stage={path}"));
 
         // 1. Bring up the GPU FIRST — before the OpenUSD/OpenExec plugin `dlopen`,
@@ -854,7 +878,9 @@ mod visionos_immersive {
             .with_runtime_prototypes(manifest.resolved_runtime_prototypes(&bundle_dir))
             .with_behavior_limits(idtx_session_orchestration::runtime::behavior_limits(
                 manifest.behavior_limits(),
-            ));
+            ))
+            .with_audio(manifest.audio.clone());
+        manifest.audio.verify_runtime(&if cfg!(feature = "audio") { vec!["audio".into(), "media-v1".into()] } else { Vec::new() })?;
         bundle_context.install_asset_search_path(&[]).map_err(|error| error.to_string())?;
 
         // 2. Open the stage on the device imported from the LayerRenderer in step 1.

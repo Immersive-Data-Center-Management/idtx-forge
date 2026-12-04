@@ -12,6 +12,8 @@ For a coding agent, provide the [experience authoring contract](src/reference/ag
 
 Try the [shared Rust module exercise](src/tutorial/07-shared-modules.md): two behavior entries import one helper in the managed workspace. It includes [ready-to-copy companion files](examples/shared-modules/README.md), Inspector setup, rust-analyzer navigation and a shared change you can verify in both behaviors.
 
+The [audio reference](src/reference/audio.md) and [portable samples](examples/audio-io/README.md) cover local PCM, generated playback and provider-neutral duplex transport using isolated background processing.
+
 The handbook was refreshed on **3 December 2026** against implementation revision `4fbce9a`. Project schema: **1**; runtime manifest schema: **2**; behavior ABI: **3**. Use a Conductor, SDK and Runtime distribution from a compatible release; additive ABI-3 APIs still require matching host support. Read the [compatibility map](src/appendices/implementation-map.md) and [validation record](src/appendices/validation.md) for review scope and example evidence.
 
 The refresh covers [multiplayer setup and lifecycle](src/composition/multiplayer.md), target-aware local/shared scene edits, runtime presence and recovery, reference/payload spawning, asset-timeline playback, coordinate-safe transform helpers, PointInstancer placement/opacity, widget sizing/images and desktop keyboard mappings. The [SDK reference](src/reference/behavior-sdk.md) and [agent guide](src/reference/agent-guide.md) describe the current contracts. Follow the [animation and routing exercise](src/tutorial/06-animation-and-routing.md) and [widget extension](src/reference/widgets.md) after Signal Room.

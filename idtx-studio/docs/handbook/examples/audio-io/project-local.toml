@@ -1,0 +1,7 @@
+version = 1
+name = "Local microphone meter"
+default_stage = "stages/local-meter.usda"
+
+[audio]
+input = true
+microphone_purpose = "Read microphone levels locally to animate the level meter."

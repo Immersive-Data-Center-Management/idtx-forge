@@ -52,7 +52,7 @@ class "IdtxBehaviorAPI" (
 )
 {
     uniform token[] idtx:behavior:capabilities (
-        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control", "multiplayer"]
+        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control", "multiplayer", "audio_input", "audio_output"]
         customData = {
             string userDocBrief = "Granted capability buckets."
         }

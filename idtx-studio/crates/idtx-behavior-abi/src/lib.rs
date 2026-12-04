@@ -32,6 +32,23 @@
 
 #![no_std]
 
+/// Additive ABI-3 audio, binary-buffer and streaming transport contracts.
+pub mod media;
+
+/// Collider reconciliation state (additive ABI 3). 0 = no physics collider,
+/// 1 = pending, 2 = ready, 3 = failed. Error: 1 nonfinite, 2 degenerate,
+/// 3 reflection, 4 shear, 5 aspect ratio, 6 unsupported shape. Surface tolerance
+/// is in metres, including the stage's metersPerUnit conversion.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ColliderStatus {
+    pub state: u32,
+    pub error: u32,
+    pub surface_tolerance_meters: f32,
+    pub reserved: u32,
+}
+const _: () = assert!(core::mem::size_of::<ColliderStatus>() == 16);
+
 use bytemuck::{Pod, Zeroable};
 
 /// ABI revision. Bump on **any** layout change below. A guest module
@@ -218,6 +235,26 @@ pub enum ErrorCode {
     InvalidArgument = 6,
     /// The host/build does not implement this optional operation.
     Unsupported = 7,
+    /// A bounded queue/slot is full or currently owned by another executor.
+    WouldBlock = 8,
+    /// The operating system denied access (distinct from a missing grant).
+    PermissionDenied = 9,
+    /// Implemented service, but no usable device/route is available.
+    Unavailable = 10,
+    /// The requested resource conflicts with an existing user of the device.
+    Busy = 11,
+    /// The requested format or routing selection is not supported.
+    UnsupportedFormat = 12,
+    /// A published resource was interrupted; explicitly reopen it.
+    Interrupted = 13,
+    /// An independent memory, stream or message ceiling was exceeded.
+    SizeLimit = 14,
+    /// An asynchronous operation was cancelled.
+    Cancelled = 15,
+    /// A bounded asynchronous operation exceeded its deadline.
+    Timeout = 16,
+    /// Transport/device operation failed after acceptance.
+    Io = 17,
 }
 
 impl ErrorCode {
@@ -240,6 +277,16 @@ impl ErrorCode {
             4 => Self::CapabilityDenied,
             5 => Self::ReadOnly,
             7 => Self::Unsupported,
+            8 => Self::WouldBlock,
+            9 => Self::PermissionDenied,
+            10 => Self::Unavailable,
+            11 => Self::Busy,
+            12 => Self::UnsupportedFormat,
+            13 => Self::Interrupted,
+            14 => Self::SizeLimit,
+            15 => Self::Cancelled,
+            16 => Self::Timeout,
+            17 => Self::Io,
             _ => Self::InvalidArgument,
         }
     }

@@ -150,7 +150,7 @@ class "IdtxBehaviorAPI" (
         server-role pawn, not just a locally-owned one."""
     )
     uniform token[] idtx:behavior:capabilities (
-        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control", "multiplayer"]
+        allowedTokens = ["input", "scene_query", "xform_write", "stage_edit", "events", "xr_hmd", "playback", "overlay", "physics", "auth_write", "net", "widget", "level_control", "multiplayer", "audio_input", "audio_output"]
         doc = """Granted capability buckets. A bucket is granted iff its token is
         present. The host links only the granted buckets into the wasmtime
         linker; an ungranted import is absent, so a module referencing it fails

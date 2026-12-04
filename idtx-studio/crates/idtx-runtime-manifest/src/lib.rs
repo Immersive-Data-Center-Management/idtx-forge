@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+mod audio;
+pub use audio::AudioConfig;
 use sha2::{Digest, Sha256};
 
 pub use idtx_net_guard::DEFAULT_MAX_ASSET_MB;
@@ -42,6 +44,8 @@ pub const ENV_ASSETS: &str = "IDTX_RUNTIME_ASSETS";
 /// Errors from loading a [`RuntimeManifest`] off disk.
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
+    #[error("invalid audio configuration: {0}")]
+    Audio(String),
     #[error("invalid runtime prototype registration: {0}")]
     InvalidRuntimePrototype(String),
     #[error("invalid credential origins: {0}")]
@@ -81,6 +85,8 @@ pub enum ManifestError {
 /// Not `Eq`: a mount offset carries `f64` components (see [`MountConfig`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeManifest {
+    #[serde(default, skip_serializing_if = "AudioConfig::is_empty")]
+    pub audio: AudioConfig,
     /// Schema version; see [`MANIFEST_VERSION`].
     #[serde(default = "default_version")]
     pub version: u32,
@@ -158,6 +164,7 @@ impl Default for RuntimeManifest {
     fn default() -> Self {
         Self {
             version: MANIFEST_VERSION,
+            audio: AudioConfig::default(),
             assets: AssetConfig::default(),
             xr: XrConfig::with_default_controllers(),
             experience: ExperienceConfig::default(),
@@ -686,6 +693,7 @@ impl RuntimeManifest {
             });
         }
         idtx_auth::AuthScopes::parse(&manifest.network.auth_origins)?;
+        manifest.audio.validate().map_err(ManifestError::Audio)?;
         for (id, prototype) in &manifest.runtime_prototypes {
             prototype.validate(id).map_err(ManifestError::InvalidRuntimePrototype)?;
         }
@@ -779,6 +787,12 @@ impl RuntimeManifest {
     #[must_use]
     pub fn with_behavior(mut self, behavior: BehaviorConfig) -> Self {
         self.behavior = behavior;
+        self
+    }
+
+    #[must_use]
+    pub fn with_audio(mut self, audio: AudioConfig) -> Self {
+        self.audio = audio;
         self
     }
 

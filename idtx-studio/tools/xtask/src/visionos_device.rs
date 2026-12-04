@@ -205,7 +205,7 @@ pub fn run_visionos_device_cmd(opts: &RunDeviceOptions) -> Result<()> {
     }
 
     // 2) Cross-build the device slice WITH the immersive renderer.
-    let mut features = vec!["visionos-immersive", "gesture-recognition"];
+    let mut features = vec!["visionos-immersive", "gesture-recognition", "audio"];
     if opts.with_metrics {
         features.push("metrics");
     }

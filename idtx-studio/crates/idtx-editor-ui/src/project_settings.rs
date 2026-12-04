@@ -194,6 +194,12 @@ pub struct ProjectSettingsState {
     pub network_max_response_mb: u32,
     /// Streamed asset cap in MiB; zero selects 256 MiB.
     pub network_max_asset_mb: u32,
+    pub audio_input: bool,
+    pub audio_output: bool,
+    pub audio_microphone_purpose: String,
+    pub audio_max_inputs: usize,
+    pub audio_max_outputs: usize,
+    pub audio_owner_buffers: usize,
 
     // ── Behavior (`[behavior.limits]`) ──────────────────────────────────────────
     /// Per-instance deferred-work byte budget (session edits, overlays, async HTTP
@@ -886,6 +892,20 @@ pub fn project_settings_window(
                                 ui.label(egui::RichText::new("0 = 256 MiB").weak());
                             });
                         });
+
+                    egui::CollapsingHeader::new("Audio").show(ui, |ui| {
+                        ui.checkbox(&mut state.audio_input, "Microphone / audio input");
+                        ui.checkbox(&mut state.audio_output, "PCM audio output");
+                        if state.audio_input {
+                            ui.label("Microphone purpose (shown by the operating system)");
+                            ui.text_edit_singleline(&mut state.audio_microphone_purpose);
+                        }
+                        ui.label("Limits: 0 uses native defaults; settings can only lower them.");
+                        ui.horizontal(|ui| { ui.label("Input streams"); ui.add(egui::DragValue::new(&mut state.audio_max_inputs).range(0..=4)); });
+                        ui.horizontal(|ui| { ui.label("Output streams"); ui.add(egui::DragValue::new(&mut state.audio_max_outputs).range(0..=8)); });
+                        ui.horizontal(|ui| { ui.label("Buffers per behavior"); ui.add(egui::DragValue::new(&mut state.audio_owner_buffers).range(0..=8)); });
+                        ui.label("Requires a native audio/media-v1 runtime. Behavior grants are configured separately.");
+                    });
 
                     // ── Behavior ─────────────────────────────────────────────
                     egui::CollapsingHeader::new("Behavior")

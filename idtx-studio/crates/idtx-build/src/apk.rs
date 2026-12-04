@@ -413,6 +413,36 @@ impl ApkAssembler {
         let jar_args = jar_update_args(&unaligned, APK_LIB_DIR);
         run_tool("jar", &self.sdk.jar, &jar_args, Some(&work))?;
 
+        // Native audio uses a tiny NativeActivity subclass for asynchronous
+        // recording permission results and focus/lifecycle. Compile and dex the
+        // generated bridge in the direct-tool pipeline as well as Gradle.
+        let java = self.staging.join("java/com/idtx/runtime/MediaActivity.java");
+        if java.is_file() {
+            let jdk = self.sdk.jar.parent().ok_or_else(|| missing("javac", &self.sdk.jar))?;
+            let javac = tool_in(jdk, "javac").ok_or_else(|| missing("javac", jdk))?;
+            let build_tools = self.sdk.aapt2.parent().ok_or_else(|| missing("d8", &self.sdk.aapt2))?;
+            let d8 = tool_in(build_tools, "d8").ok_or_else(|| missing("d8", build_tools))?;
+            let classes = work.join("classes");
+            let dex = work.join("dex");
+            mkdir(&classes)?; mkdir(&dex)?;
+            run_tool("javac", &javac, &["-source".into(), "8".into(), "-target".into(), "8".into(),
+                "-classpath".into(), self.sdk.android_jar.display().to_string(), "-d".into(), classes.display().to_string(),
+                java.display().to_string()], None)?;
+            let mut args = vec!["--min-api".into(), self.min_sdk.to_string(), "--lib".into(), self.sdk.android_jar.display().to_string(),
+                "--output".into(), dex.display().to_string()];
+            let class_dir = classes.join("com/idtx/runtime");
+            for entry in std::fs::read_dir(&class_dir).map_err(|source| ApkError::Io { path: class_dir.clone(), source })? {
+                let path = entry.map_err(|source| ApkError::Io { path: class_dir.clone(), source })?.path();
+                if path.extension().is_some_and(|ext| ext == "class") { args.push(path.display().to_string()); }
+            }
+            let (path, home) = self.sdk.apksigner_env();
+            let mut env = Vec::new();
+            if let Some(path) = &path { env.push(("PATH", path.as_str())); }
+            if let Some(home) = &home { env.push(("JAVA_HOME", home.as_str())); }
+            run_tool_env("d8", &d8, &args, None, &env)?;
+            run_tool("jar", &self.sdk.jar, &jar_update_args(&unaligned, "classes.dex"), Some(&dex))?;
+        }
+
         // 3. zipalign -f 4.
         let aligned = work.join("aligned.apk");
         let za = zipalign_args(&unaligned, &aligned);
@@ -1188,13 +1218,22 @@ mod tests {
     /// keytool → apksigner and asserts `apksigner verify` passes.
     #[test]
     fn assembles_and_verifies_a_real_apk_when_sdk_present() {
+        assemble_fixture_with_sdk(false);
+    }
+
+    #[test]
+    fn audio_activity_is_compiled_dexed_and_signed_when_sdk_present() {
+        assemble_fixture_with_sdk(true);
+    }
+
+    fn assemble_fixture_with_sdk(audio: bool) {
         let Ok(sdk) = AndroidSdk::discover() else {
             eprintln!("skipping: no Android SDK (set ANDROID_HOME) — tool-bound test");
             return;
         };
 
-        let tmp = std::env::temp_dir().join("idtx-apk-assembler-test");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let scratch = tempfile::tempdir().unwrap();
+        let tmp = scratch.path();
         let staging = tmp.join("stage");
         let jni = staging.join("jniLibs").join("arm64-v8a");
         let assets = staging.join("assets");
@@ -1208,8 +1247,16 @@ mod tests {
         let manifest = include_str!("../templates/android/AndroidManifest.xml")
             .replace("{{PACKAGE}}", "com.idtx.assemblertest")
             .replace("{{LABEL}}", "AssemblerTest")
-            .replace("{{LIB_NAME}}", "idtx_runtime");
+            .replace("{{LIB_NAME}}", "idtx_runtime")
+            .replace("{{AUDIO_PERMISSION}}", if audio { "<uses-permission android:name=\"android.permission.RECORD_AUDIO\" />" } else { "" })
+            .replace("{{ACTIVITY}}", if audio { "com.idtx.runtime.MediaActivity" } else { "android.app.NativeActivity" })
+            .replace("{{HAS_CODE}}", if audio { "true" } else { "false" });
         std::fs::write(staging.join("AndroidManifest.xml"), manifest).unwrap();
+        if audio {
+            let source = staging.join("java/com/idtx/runtime/MediaActivity.java");
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(source, include_str!("../templates/android/MediaActivity.java")).unwrap();
+        }
         // A stand-in native lib + a payload asset — the pipeline treats both as
         // opaque bytes.
         std::fs::write(jni.join("libidtx_runtime.so"), b"\x7fELF stub bytes").unwrap();
@@ -1221,6 +1268,7 @@ mod tests {
         // (`InvalidPathException: Illegal character [?]`) in the field. Assembling
         // from it exercises the `simplify()` fix end-to-end against the real tools.
         let staging_canon = std::fs::canonicalize(&staging).unwrap_or(staging.clone());
+        let jar = sdk.jar.clone();
         let apk = ApkAssembler::new(sdk, &staging_canon, &out)
             .assemble()
             .expect("apk assembly");
@@ -1230,6 +1278,10 @@ mod tests {
             "apk should be non-empty"
         );
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        if audio {
+            let listing = std::process::Command::new(jar).arg("tf").arg(&apk).output().unwrap();
+            assert!(listing.status.success());
+            assert!(String::from_utf8_lossy(&listing.stdout).lines().any(|line| line == "classes.dex"));
+        }
     }
 }

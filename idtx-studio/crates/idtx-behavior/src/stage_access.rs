@@ -134,13 +134,15 @@ pub(crate) struct SpawnCompletion {
 
 /// Per-store host state carried by the wasmtime `Store<HostState>`.
 pub struct HostState {
+    pub(crate) media: Option<idtx_media::Client>,
+    pub(crate) media_worker: bool,
     pub(crate) multiplayer: crate::multiplayer::MultiplayerQueue,
     pub(crate) input_capture: Arc<Mutex<crate::input_capture::InputCapture>>,
     pub(crate) input_owner_key: String,
     pub(crate) input_player: WireEntity,
     pub(crate) input_capture_phase: bool,
     /// Immutable context captured before instantiation and attachment hooks.
-    pub(crate) behavior_context: Option<String>,
+    pub(crate) behavior_context: Option<Arc<str>>,
     pub(crate) spawn_generation: u64,
     /// Last SDK-reported authored hook error, reset before every dispatch.
     pub(crate) hook_error: Option<ErrorCode>,
@@ -311,6 +313,8 @@ impl HostState {
         work: crate::limits::WorkLimits,
     ) -> Self {
         Self {
+            media: None,
+            media_worker: false,
             behavior_context: None,
             multiplayer: crate::multiplayer::MultiplayerQueue::new(budget.clone()),
             spawn_generation: 1,
@@ -364,6 +368,7 @@ impl HostState {
 
     /// A disabled instance cannot publish more work or retain undelivered work.
     pub(crate) fn disable_work(&mut self) {
+        if let Some(media) = &self.media { media.retire(); }
         self.multiplayer.clear();
         self.cancel_level_transition = false;
         self.spawn_records.clear();
@@ -423,6 +428,13 @@ impl HostState {
     }
 
     // -- xform imports (capability: xform_write / scene_query) --------
+
+    pub fn collider_status(&self, entity: WireEntity) -> Result<idtx_behavior_abi::ColliderStatus, ErrorCode> {
+        if !self.capabilities.physics && !self.capabilities.scene_query { return Err(ErrorCode::CapabilityDenied); }
+        let world = self.world().ok_or(ErrorCode::NotFound)?;
+        let entity = resolve_live(world, entity)?;
+        Ok(world.get::<ec::ColliderReadiness>(entity).map_or_else(Default::default, |status| status.0))
+    }
 
     /// Read an entity's local transform.
     pub fn get_xform(&self, entity: WireEntity) -> Result<Xform, ErrorCode> {
@@ -1518,6 +1530,7 @@ impl HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
+        if !self.media_worker && let Some(media) = &self.media { media.retire(); }
         // Also invalidates in-flight broadcasts, widget ownership, and workers
         // whose reserved completion outlives the store.
         self.queue_budget.close();

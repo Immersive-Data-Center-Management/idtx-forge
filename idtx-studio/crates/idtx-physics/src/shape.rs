@@ -60,6 +60,9 @@ impl Axis {
 /// half-space the plan calls for (`UsdGeomPlane` + `CollisionAPI`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhysicsShape {
+    /// Faithful affine image of an analytic primitive. Its convex surface has a
+    /// fixed tessellation and bypasses scanned-hull reduction/rounding entirely.
+    ScaledPrimitive { primitive: crate::scaling::Primitive, scale: Vec3 },
     Sphere {
         radius: f32,
     },
@@ -170,6 +173,7 @@ impl PhysicsShape {
     #[must_use]
     pub fn to_shared_shape(&self) -> Option<SharedShape> {
         match self {
+            Self::ScaledPrimitive { primitive, scale } => crate::scaling::build(*primitive, *scale),
             Self::Sphere { radius } => Some(SharedShape::ball(*radius)),
             Self::Cuboid { half_extents } => Some(SharedShape::cuboid(
                 half_extents.x,

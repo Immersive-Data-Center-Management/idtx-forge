@@ -448,6 +448,28 @@ mod client {
         validate_endpoint_with_timeout(url, policy, DNS_TIMEOUT)
     }
 
+    /// WebSocket handshakes use the identical origin/port/private-address gate
+    /// as HTTP: `ws` maps to `http`, `wss` to `https`. Query parameters and explicit
+    /// ports are preserved. Use the returned addresses for the TCP connection;
+    /// never let a WebSocket convenience connector resolve the hostname again.
+    pub fn websocket_http_url(value: &str) -> Result<String, EndpointRejection> {
+        let mut url = reqwest::Url::parse(value)
+            .map_err(|_| EndpointRejection::Policy("invalid WebSocket URL".into()))?;
+        let scheme = match url.scheme() {
+            "ws" => "http", "wss" => "https",
+            _ => return Err(EndpointRejection::Policy("expected ws/wss".into())),
+        };
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            return Err(EndpointRejection::Policy("WebSocket userinfo/fragments are not permitted".into()));
+        }
+        url.set_scheme(scheme).map_err(|_| EndpointRejection::Policy("invalid scheme".into()))?;
+        Ok(url.to_string())
+    }
+
+    pub fn validate_websocket_endpoint(value: &str, policy: &NetworkPolicy) -> Result<ValidatedEndpoint, EndpointRejection> {
+        validate_endpoint(&websocket_http_url(value)?, policy)
+    }
+
     /// Like [`validate_endpoint`], with a caller's remaining DNS time budget.
     /// The shared five-second DNS ceiling still applies.
     pub fn validate_endpoint_with_timeout(
@@ -809,6 +831,7 @@ mod client {
 
 #[cfg(feature = "client")]
 pub use client::{
+    validate_websocket_endpoint, websocket_http_url,
     host_matches_allowlist, host_matches_pattern, is_blocked_ip, locked_client, redact_url,
     validate_endpoint, validate_endpoint_with_timeout, EndpointRejection, ValidatedEndpoint, DNS_TIMEOUT,
 };

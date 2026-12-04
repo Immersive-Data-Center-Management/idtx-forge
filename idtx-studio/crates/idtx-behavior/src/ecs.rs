@@ -112,3 +112,6 @@ pub struct Relationships(pub std::collections::BTreeMap<String, RelationshipBind
 /// to refresh the world matrix for this prim this frame.
 #[derive(Component, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransformDirty;
+/// Published by physics only after the matching scaled collider is installed.
+#[derive(bevy_ecs::prelude::Component, Clone, Copy, Debug, Default)]
+pub struct ColliderReadiness(pub idtx_behavior_abi::ColliderStatus);

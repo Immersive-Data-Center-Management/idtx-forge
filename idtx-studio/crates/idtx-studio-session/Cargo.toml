@@ -10,6 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
+audio = ["idtx-behavior/audio"]
 authoring = ["idtx-usd/authoring"]
 metrics = ["idtx-render/metrics", "idtx-scene/metrics", "idtx-openxr-sys?/metrics", "idtx-behavior/metrics"]
 # Persistent BVH broad-phase for behaviour raycasts (`idtx-scene/collision-bvh`).

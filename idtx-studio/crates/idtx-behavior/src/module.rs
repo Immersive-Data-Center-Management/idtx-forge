@@ -54,6 +54,8 @@ pub struct ExportedHooks {
     pub on_stage_event: bool,
     /// Optional input edge hook (`_idtx_on_input`).
     pub on_input: bool,
+    pub on_audio: bool,
+    pub on_media: bool,
 }
 
 impl ExportedHooks {
@@ -74,6 +76,8 @@ impl ExportedHooks {
                 "_idtx_on_destroy" => h.on_destroy = true,
                 "_idtx_on_stage_event" => h.on_stage_event = true,
                 "_idtx_on_input" => h.on_input = true,
+                "_idtx_on_audio" => h.on_audio = true,
+                "_idtx_on_media" => h.on_media = true,
                 _ => {}
             }
         }

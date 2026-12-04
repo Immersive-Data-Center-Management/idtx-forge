@@ -626,6 +626,7 @@ impl RuntimePlayer {
         let Some(live) = self.live.as_mut() else {
             return;
         };
+        let _audio_frame = idtx_behavior::MediaService::global().frame_scope();
         #[cfg(feature = "metrics")]
         let _whole_frame = live.frame_metrics.start();
         #[cfg(feature = "metrics")]
@@ -801,6 +802,7 @@ impl RuntimePlayer {
 
 impl ApplicationHandler for RuntimePlayer {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        idtx_behavior::media_platform::set_suspended(false);
         if self.live.is_some() {
             // Already live. On desktop winit resumes exactly once, so this is
             // never reached; on Android a resume after a `suspended` tear-down
@@ -833,6 +835,7 @@ impl ApplicationHandler for RuntimePlayer {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        idtx_behavior::media_platform::set_suspended(true);
         // On Android the native window (and the wgpu surface bound to it) is
         // destroyed when the activity is backgrounded; drop all live GPU +
         // surface + session state so the next `resumed` rebuilds it against the

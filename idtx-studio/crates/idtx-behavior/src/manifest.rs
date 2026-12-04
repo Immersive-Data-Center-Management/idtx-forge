@@ -170,6 +170,10 @@ pub struct Capabilities {
     /// Core discovery/session lifecycle. Network policy and Core permissions
     /// are enforced separately; this grants no generic shared-stage writes.
     pub multiplayer: bool,
+    /// Native microphone PCM and asynchronous OS recording authorization.
+    pub audio_input: bool,
+    /// User-relative PCM output; independent of animation `playback` and input.
+    pub audio_output: bool,
 }
 
 impl Capabilities {
@@ -191,6 +195,8 @@ impl Capabilities {
             widget: true,
             level_control: true,
             multiplayer: true,
+            audio_input: true,
+            audio_output: true,
         }
     }
 
@@ -221,6 +227,8 @@ impl Capabilities {
                 "widget" => caps.widget = true,
                 "level_control" => caps.level_control = true,
                 "multiplayer" => caps.multiplayer = true,
+                "audio_input" => caps.audio_input = true,
+                "audio_output" => caps.audio_output = true,
                 _ => {}
             }
         }
@@ -247,6 +255,8 @@ impl Capabilities {
             (self.widget, "widget"),
             (self.level_control, "level_control"),
             (self.multiplayer, "multiplayer"),
+            (self.audio_input, "audio_input"),
+            (self.audio_output, "audio_output"),
         ];
         flags
             .into_iter()
@@ -273,6 +283,8 @@ impl Capabilities {
             "widget" => self.widget = granted,
             "level_control" => self.level_control = granted,
             "multiplayer" => self.multiplayer = granted,
+            "audio_input" => self.audio_input = granted,
+            "audio_output" => self.audio_output = granted,
             _ => {}
         }
     }
@@ -295,6 +307,8 @@ impl Capabilities {
             widget: self.widget && !other.widget,
             level_control: self.level_control && !other.level_control,
             multiplayer: self.multiplayer && !other.multiplayer,
+            audio_input: self.audio_input && !other.audio_input,
+            audio_output: self.audio_output && !other.audio_output,
         }
     }
 
@@ -322,10 +336,12 @@ pub fn capability_label(token: &str) -> &str {
         "overlay" => "overlay (render overlays)",
         "physics" => "physics (suspend / resume body)",
         "auth_write" => "auth_write (store auth token / creds)",
-        "net" => "net (HTTP egress, allowlist-gated)",
+        "net" => "net (HTTP / WebSocket, allowlist-gated)",
         "widget" => "widget (panel interaction handler)",
         "level_control" => "level_control (request level transition)",
         "multiplayer" => "multiplayer (Core session lifecycle)",
+        "audio_input" => "audio_input (microphone PCM)",
+        "audio_output" => "audio_output (PCM playback)",
         other => other,
     }
 }
@@ -401,6 +417,8 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "widget",
     "level_control",
     "multiplayer",
+    "audio_input",
+    "audio_output",
 ];
 
 impl BehaviorManifest {
@@ -429,6 +447,8 @@ impl BehaviorManifest {
                 "widget" => caps.widget = *granted,
                 "level_control" => caps.level_control = *granted,
                 "multiplayer" => caps.multiplayer = *granted,
+                "audio_input" => caps.audio_input = *granted,
+                "audio_output" => caps.audio_output = *granted,
                 _ => unreachable!("guarded by KNOWN_CAPABILITIES above"),
             }
         }

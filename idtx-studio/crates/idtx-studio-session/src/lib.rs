@@ -6856,6 +6856,16 @@ impl StudioSession {
                     {
                         self.physics_dirty_prims.push(change.prim);
                     }
+                    if change.domains.contains(DirtyDomains::TRANSFORM)
+                        && let Some(physics) = &self.physics {
+                        self.physics_dirty_prims.extend(physics.transformed_colliders(&self.hydrator, change.prim));
+                    }
+                }
+                for &prim in &self.physics_dirty_prims {
+                    if let Some(entity) = self.hydrator.entity_for(prim) {
+                        self.hydrator.world_mut().entity_mut(entity).insert(idtx_behavior::ecs::ColliderReadiness(
+                            idtx_behavior_abi::ColliderStatus { state: 1, ..Default::default() }));
+                    }
                 }
             }
         }
@@ -7503,7 +7513,8 @@ impl StudioSession {
     /// that was previously two full drain+reproject passes. The desktop/headless
     /// path passes `false` (physics owns the sole drain there).
     #[cfg(feature = "physics")]
-    pub fn tick_physics(&mut self, dt: f32, defer_reprojection: bool) -> Result<(), SessionError> {
+    fn reconcile_physics(&mut self) {
+        let changed = self.physics_build_gen != Some(self.topology_generation) || !self.physics_dirty_prims.is_empty();
         // Build once, lazily. Detection returns `None` when no UsdPhysicsScene is
         // present → simulation stays off; we retry on each topology change so a
         // scene introduced by a later payload load still activates. Once built,
@@ -7546,11 +7557,26 @@ impl StudioSession {
                     physics::reconcile_dirty(&mut self.service, &self.hydrator, sub, &dirty);
                 self.physics = Some(sub);
                 if needs_full {
-                    self.physics_build_gen = None;
+                    self.physics = physics::detect_and_build(&mut self.service, &self.hydrator, self.physics.take());
+                    self.physics_build_gen = Some(self.topology_generation);
                 }
             }
             // If `self.physics` is `None` (no scene), the drained dirty set is dropped.
         }
+
+        if changed {
+            if let Some(physics) = &self.physics { physics.publish_readiness(&mut self.hydrator); }
+            else {
+                let obsolete: Vec<_> = self.hydrator.world().iter_entities()
+                    .filter(|e| e.get::<idtx_behavior::ecs::ColliderReadiness>().is_some()).map(|e| e.id()).collect();
+                for entity in obsolete { self.hydrator.world_mut().entity_mut(entity).remove::<idtx_behavior::ecs::ColliderReadiness>(); }
+            }
+        }
+    }
+
+    #[cfg(feature = "physics")]
+    pub fn tick_physics(&mut self, dt: f32, defer_reprojection: bool) -> Result<(), SessionError> {
+        self.reconcile_physics();
 
         // Feed kinematic goals, step, and collect dynamic authoring entries while
         // the physics borrow is live; drop it before authoring (which borrows
@@ -8724,6 +8750,14 @@ impl StudioSession {
         self.behavior_reconcile_pending = self.authored_behaviors_enabled;
         self.behavior_reconcile_scope = None;
         self.install_scene_backend();
+    }
+
+    pub fn configure_audio(&mut self, input: bool, output: bool, limits: idtx_behavior::MediaLimits) {
+        self.behaviors.configure_audio(input, output, limits);
+    }
+
+    pub fn audio_handoff_metrics(&self) -> idtx_behavior::AudioHandoffMetrics {
+        self.behaviors.audio_handoff_metrics()
     }
 
     pub fn experience_state(&self) -> idtx_behavior::ExperienceState { self.behaviors.experience_state() }

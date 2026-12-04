@@ -135,6 +135,12 @@ pub(crate) fn state_from_project(project: &IdtxProject) -> ProjectSettingsState 
         network_auth_origins: m.network.auth_origins.join("\n"),
         network_max_response_mb: m.network.max_response_mb,
         network_max_asset_mb: m.network.max_asset_mb,
+        audio_input: m.audio.input,
+        audio_output: m.audio.output,
+        audio_microphone_purpose: m.audio.microphone_purpose.clone(),
+        audio_max_inputs: m.audio.max_inputs,
+        audio_max_outputs: m.audio.max_outputs,
+        audio_owner_buffers: m.audio.owner_buffers,
 
         behavior_queue_bytes: m.behavior.limits.queue_bytes,
         behavior_argument_bytes: m.behavior.limits.argument_bytes,
@@ -206,6 +212,13 @@ pub(crate) fn apply_state_to_manifest(
     let auth_origins: Vec<String> = state.network_auth_origins.lines().map(str::trim)
         .filter(|s| !s.is_empty()).map(str::to_owned).collect();
     idtx_auth::AuthScopes::parse(&auth_origins).map_err(|e| vec![format!("Credential origins: {e}")])?;
+    let audio = idtx_project::AudioConfig {
+        input: state.audio_input, output: state.audio_output,
+        microphone_purpose: state.audio_microphone_purpose.trim().into(),
+        max_inputs: state.audio_max_inputs, max_outputs: state.audio_max_outputs,
+        owner_buffers: state.audio_owner_buffers, minimum_media_version: 1,
+    };
+    audio.validate().map_err(|e| vec![format!("Audio: {e}")])?;
 
     // ── Runtime prototypes ── fold the ordered rows into the manifest's keyed
     // `BTreeMap`, enforcing a unique, non-blank key per row. Built up-front (like
@@ -269,6 +282,7 @@ pub(crate) fn apply_state_to_manifest(
     manifest.network.private_hosts = state.network_private_hosts.lines().map(str::trim)
         .filter(|s| !s.is_empty()).map(str::to_owned).collect();
     manifest.network.auth_origins = auth_origins;
+    manifest.audio = audio;
 
     // ── Behavior ── per-instance work-budget caps; 0 = runtime default.
     manifest.behavior.limits.queue_bytes = state.behavior_queue_bytes;

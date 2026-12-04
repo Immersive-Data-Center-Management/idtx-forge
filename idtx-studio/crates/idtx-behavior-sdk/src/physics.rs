@@ -39,6 +39,21 @@ pub struct Physics {
 }
 
 impl Physics {
+    /// Physics readiness is separate from transform projection. Pending means
+    /// the next reconciliation has not installed the collider yet; Failed carries
+    /// a shape/transform diagnostic rather than silently approximating it.
+    pub fn collider_status(self, entity: Entity) -> Result<crate::abi::ColliderStatus> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            #[link(wasm_import_module = "idtx")]
+            unsafe extern "C" { fn idtx_collider_status(entity: u64, out: *mut crate::abi::ColliderStatus) -> u32; }
+            let mut out = crate::abi::ColliderStatus::default();
+            check(crate::abi::ErrorCode::from_u32(unsafe { idtx_collider_status(entity.wire().to_bits(), &mut out) }))?;
+            Ok(out)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        { let _ = entity; Err(crate::abi::ErrorCode::Unsupported.into()) }
+    }
     /// Construct the handle for the current hook. Cheap; holds no state.
     #[must_use]
     pub(crate) fn current() -> Self {

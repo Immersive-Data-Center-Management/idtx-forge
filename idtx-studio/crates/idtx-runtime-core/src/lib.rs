@@ -55,6 +55,11 @@ pub enum RuntimeError {
     Message(String),
 }
 
+/// Atomic platform bridge; safe before the media service is initialized.
+pub fn set_audio_lifecycle(reason: u32, suspended: bool) {
+    if matches!(reason, 1 | 2) { idtx_behavior::media_platform::set_reason(reason, suspended); }
+}
+
 /// Resolve a `BehaviorRef::module_asset` path to `.wasm` bytes, relative to the
 /// stage directory. Absolute paths are read as-is.
 
@@ -98,6 +103,18 @@ fn prepare_remote(cfg: &RunConfig, resolver_plugin_dir: Option<&std::path::Path>
     remote::prepare(cfg, resolver_plugin_dir);
     #[cfg(not(feature = "remote"))]
     let _ = (cfg, resolver_plugin_dir);
+}
+
+fn validate_audio_config(cfg: &RunConfig) -> Result<(), RuntimeError> {
+    #[cfg(feature = "metrics")]
+    {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        idtx_behavior::MediaService::configure_trace(idtx_studio_session::xr_metrics::metrics_output_dir()
+            .join(format!("idtx-audio-frame-{stamp}.jsonl")));
+    }
+    cfg.audio.verify_runtime(&if cfg!(feature = "audio") {
+        vec!["audio".into(), "media-v1".into()]
+    } else { Vec::new() }).map_err(RuntimeError::Message)
 }
 
 /// Install `cfg.asset_search_dirs` as the USD default-resolver search path so a
@@ -234,6 +251,7 @@ fn staged_exec_dir(stage: &std::path::Path) -> Option<PathBuf> {
 ///
 /// Propagates window/GPU/stage/event-loop failures.
 pub fn run(cfg: RunConfig) -> Result<(), RuntimeError> {
+    validate_audio_config(&cfg)?;
     prepare_remote(&cfg, None);
     #[cfg(feature = "openexec")]
     let exec_staged = staged_exec_dir(&cfg.stage);
@@ -247,6 +265,7 @@ pub fn run(cfg: RunConfig) -> Result<(), RuntimeError> {
     let event_loop = winit::event_loop::EventLoop::new()?;
     let mut app = player::RuntimePlayer::new(cfg);
     event_loop.run_app(&mut app)?;
+    let _ = idtx_behavior::MediaService::global().shutdown_and_wait(std::time::Duration::from_secs(2));
     app.into_result()
 }
 
@@ -411,6 +430,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> Result<(), RuntimeError
         .map_err(|e| RuntimeError::Message(format!("load extracted run.toml: {e}")))?;
     let mut cfg = crate::bootstrap::resolve_with(&manifest, None, None, None, Some(&payload))
         .map_err(RuntimeError::Message)?;
+    validate_audio_config(&cfg)?;
     // The project asset root extracts to `<payload>/assets`; the manifest-derived
     // search path resolves wrong on Android (current_exe is `/system/bin`), so
     // anchor the resolver at the extracted assets dir when present, plus the
@@ -461,6 +481,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> Result<(), RuntimeError
         .build()?;
     let mut player = player::RuntimePlayer::new(cfg);
     event_loop.run_app(&mut player)?;
+    let _ = idtx_behavior::MediaService::global().shutdown_and_wait(std::time::Duration::from_secs(2));
     player.into_result()
 }
 
@@ -512,7 +533,8 @@ fn configure_runtime_session(session: &mut StudioSession, cfg: &RunConfig) -> us
     // `source_path()` equals `cfg.stage`, so that path is unchanged.
     let bundle = idtx_session_orchestration::BundleContext::for_stage(&cfg.stage).with_state(cfg.experience_state.clone())
         .with_runtime_prototypes(cfg.runtime_prototypes.clone())
-        .with_behavior_limits(cfg.behavior_limits());
+        .with_behavior_limits(cfg.behavior_limits())
+        .with_audio(cfg.audio.clone());
     let attached_behaviors = bundle.configure_session(session);
 
     // Render through the local player's camera when the stage carries one
@@ -575,6 +597,7 @@ pub fn build_transition_driver(
 /// Propagates stage-open failures; returns [`RuntimeError::NoHeadlessAdapter`]
 /// when no wgpu adapter is available.
 pub fn run_headless(cfg: &RunConfig) -> Result<HeadlessReport, RuntimeError> {
+    validate_audio_config(cfg)?;
     prepare_remote(cfg, None);
     #[cfg(feature = "openexec")]
     let exec_staged = staged_exec_dir(&cfg.stage);
@@ -672,6 +695,7 @@ pub fn run_headless(cfg: &RunConfig) -> Result<HeadlessReport, RuntimeError> {
     #[cfg(feature = "metrics")]
     let frame_metrics = idtx_session_orchestration::frame_metrics::FrameMetrics::new("headless", 16_666_667);
     for _ in 0..frames {
+        let _audio_frame = idtx_behavior::MediaService::global().frame_scope();
         #[cfg(feature = "metrics")]
         let _whole_frame = frame_metrics.start();
         {

@@ -230,7 +230,9 @@ impl Drop for EpochTicker {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            // The ticker observes stop within one tick. Scene travel/drop may
+            // execute on the frame thread, where even a 1 ms join is a stall.
+            drop(h);
         }
     }
 }

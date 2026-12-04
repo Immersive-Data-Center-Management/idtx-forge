@@ -1,0 +1,13 @@
+version = 1
+name = "Portable duplex relay"
+default_stage = "stages/duplex.usda"
+
+[audio]
+input = true
+output = true
+microphone_purpose = "Send your microphone audio to the controlled two-client demonstration relay."
+
+[network]
+allow = true
+allowed_hosts = ["127.0.0.1"]
+private_hosts = ["127.0.0.1"]

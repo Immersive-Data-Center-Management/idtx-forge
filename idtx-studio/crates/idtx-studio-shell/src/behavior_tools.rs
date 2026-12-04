@@ -545,6 +545,13 @@ fn run_verify(src: &Path, opts: &BuildOptions, configured: &[String]) -> Result<
     })?;
     let caps = Capabilities::from_tokens(configured.iter().map(String::as_str));
     let report = verify_link(&bytes, caps).map_err(|e| e.to_string())?;
+    let native = idtx_behavior::analyze::native_features_for_imports(idtx_behavior::idtx_imports(&bytes).map_err(|e| e.to_string())?);
+    if !native.is_empty() {
+        let runtime = crate::runtime_launch::runtime_binary_path().map_err(|e| format!("select a matching native runtime: {e}"))?;
+        let metadata = idtx_build::runtime_build_metadata(&runtime).map_err(|e| e.to_string())?;
+        let missing: Vec<_> = native.iter().filter(|f| !metadata.features.contains(f)).collect();
+        if !missing.is_empty() { return Err(format!("selected runtime lacks native features {missing:?}; rebuild/distribute the runtime alongside the SDK")); }
+    }
     let tokens = |c: Capabilities| -> Vec<String> {
         c.to_tokens().into_iter().map(str::to_owned).collect()
     };

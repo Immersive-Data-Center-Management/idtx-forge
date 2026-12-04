@@ -181,6 +181,7 @@ use super::*;
             entry_override: None,
             loose_levels: false,
             network: NetworkConfig::default(),
+            audio: Default::default(),
             behavior: idtx_runtime_manifest::BehaviorConfig::default(),
             embed_dev_token: None,
             texture_quality: None,
@@ -190,4 +191,8 @@ use super::*;
         };
         assert_eq!(plan.cooked_features(), vec!["extra", "pcvr", "shared"]);
     }
+}
+/// Inspect the exact native executable selected by authoring/preview tooling.
+pub fn runtime_build_metadata(path: &std::path::Path) -> std::io::Result<idtx_build_metadata::RuntimeBuildMetadata> {
+    idtx_build_metadata::RuntimeBuildMetadata::read_binary(path)
 }

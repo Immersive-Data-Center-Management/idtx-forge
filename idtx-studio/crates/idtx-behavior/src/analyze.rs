@@ -72,6 +72,22 @@ pub fn idtx_imports(wasm: &[u8]) -> Result<Vec<String>, AnalyzeError> {
         .collect())
 }
 
+/// Native feature requirements for additive ABI-3 imports. Link analysis on the
+/// authoring host alone cannot prove a selected foreign runtime implements them.
+pub fn native_features_for_imports(imports: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let mut features = Vec::new();
+    for name in imports {
+        let name = name.as_ref();
+        if ["idtx_audio_", "idtx_buffer_", "idtx_processing_", "idtx_media_", "idtx_socket_", "idtx_http_buffer_"].iter().any(|p| name.starts_with(p)) {
+            features.push("media-v1".to_owned());
+        }
+        if name.starts_with("idtx_audio_") { features.push("audio".to_owned()); }
+        if name == "idtx_collider_status" { features.push("collider-fidelity-v1".to_owned()); }
+        if name.starts_with("idtx_socket_") || name.starts_with("idtx_http_buffer_") { features.push("remote".to_owned()); }
+    }
+    features.sort(); features.dedup(); features
+}
+
 /// The minimal capability grant under which `wasm` still links.
 pub fn required_capabilities(wasm: &[u8]) -> Result<Capabilities, AnalyzeError> {
     let engine = Engine::default();

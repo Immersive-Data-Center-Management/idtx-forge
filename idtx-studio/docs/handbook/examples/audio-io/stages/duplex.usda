@@ -1,0 +1,17 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Cube "Duplex" (prepend apiSchemas = ["IdtxBehaviorAPI"]) {
+        double size = 0.5
+        string idtx:behavior:name = "duplex audio relay"
+        string idtx:behavior:uuid = "audio-duplex-v1"
+        token idtx:behavior:kind = "runtime"
+        asset idtx:behavior:source = @../behaviors/duplex.rs@
+        token[] idtx:behavior:capabilities = ["audio_input", "audio_output", "net"]
+        string idtx:behavior:context = '{"enabled":true,"relay":"ws://127.0.0.1:8765/relay"}'
+    }
+}

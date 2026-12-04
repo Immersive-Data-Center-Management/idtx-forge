@@ -57,7 +57,7 @@ idtx-auth.workspace = true
 # `net` feature enabled so the capability verifier recognises the HTTP imports
 # (otherwise a `net` behavior's imports read as unsatisfiable). Analysis-only —
 # the live runtime engine lives in idtx-studio-session.
-idtx-behavior = { workspace = true, optional = true, features = ["net"] }
+idtx-behavior = { workspace = true, optional = true, features = ["net", "audio"] }
 idtx-behavior-build = { workspace = true, optional = true }
 idtx-build = { workspace = true, optional = true }
 idtx-collab = { workspace = true, optional = true }

@@ -37,6 +37,9 @@ pub mod spawn;
 pub mod stage_access;
 pub mod widget;
 mod work;
+mod media_worker;
+pub use idtx_media::{HandoffMetrics as AudioHandoffMetrics, Limits as MediaLimits, MediaService};
+pub use idtx_media::platform as media_platform;
 pub mod xr_snapshot;
 pub mod xr_sources;
 

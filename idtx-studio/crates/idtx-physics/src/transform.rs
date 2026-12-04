@@ -2,8 +2,8 @@
 //!
 //! Physics works on rigid **isometries** (rotation + translation); USD world
 //! matrices routinely carry scale. The read path decomposes world → (pose,
-//! scale) and bakes uniform scale into the collider; non-uniform scale on a
-//! physics body is unsupported (plan §5.5). The write-back path converts the
+//! scale) and bakes per-axis scale into the collider (see [`crate::scaling`]).
+//! The write-back path converts the
 //! solver's **world** pose into the prim's **local** `xformOp:transform` matrix
 //! (plan §7.2) — `local == world` only when every ancestor is identity, which
 //! is not guaranteed.
@@ -31,10 +31,28 @@ pub fn decompose(world: Mat4) -> Decomposed {
     }
 }
 
-/// Whether `scale` is (near-)uniform within `eps` relative tolerance. Physics
-/// bodies require uniform scale (parry rigid shapes carry no non-uniform scale);
-/// a non-uniform factor makes a rotating body shear, so the hydrator warns and
-/// treats the body as uniform-at-its-mean.
+/// Validate a rigid-plus-positive-scale transform before decomposition. Parent
+/// non-uniform scale followed by rotation can introduce shear; averaging its
+/// columns would produce a collider that disagrees with picking and rendering.
+pub fn checked_decompose(world: Mat4) -> Result<Decomposed, crate::ScaleError> {
+    use crate::ScaleError;
+    if !world.is_finite() { return Err(ScaleError::NonFinite); }
+    if world.x_axis.w.abs() > 1e-6 || world.y_axis.w.abs() > 1e-6 || world.z_axis.w.abs() > 1e-6
+        || (world.w_axis.w - 1.0).abs() > 1e-6 { return Err(ScaleError::Shear); }
+    let columns = [world.x_axis.truncate(), world.y_axis.truncate(), world.z_axis.truncate()];
+    if columns.iter().any(|c| c.length() <= 1e-6) { return Err(ScaleError::Degenerate); }
+    if world.determinant() < 0.0 { return Err(ScaleError::Reflection); }
+    let n = columns.map(|c| c.normalize());
+    if n[0].dot(n[1]).abs().max(n[0].dot(n[2]).abs()).max(n[1].dot(n[2]).abs()) > 1e-6 { return Err(ScaleError::Shear); }
+    let result = decompose(world);
+    if !result.scale.is_finite() || !result.pose.rotation.is_finite() || !result.pose.translation.is_finite() {
+        return Err(ScaleError::NonFinite);
+    }
+    Ok(result)
+}
+
+/// Whether `scale` is (near-)uniform within `eps` relative tolerance. Deformed
+/// primitive colliders use the separate fidelity-preserving scaling path.
 #[must_use]
 pub fn is_uniform_scale(scale: Vec3, eps: f32) -> bool {
     let max = scale.abs().max_element();

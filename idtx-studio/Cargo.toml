@@ -8,6 +8,7 @@ members = [
     "crates/idtx-authoring",
     "crates/idtx-assets",
     "crates/idtx-auth",
+    "crates/idtx-media",
     "crates/idtx-editor-model",
     "crates/idtx-editor-ui",
     "crates/idtx-extension",
@@ -162,6 +163,7 @@ winresource = "0.1"
 
 idtx-assets          = { path = "crates/idtx-assets" }
 idtx-auth            = { path = "crates/idtx-auth" }
+idtx-media           = { path = "crates/idtx-media" }
 idtx-authoring       = { path = "crates/idtx-authoring" }
 idtx-behavior        = { path = "crates/idtx-behavior" }
 idtx-behavior-abi    = { path = "crates/idtx-behavior-abi" }

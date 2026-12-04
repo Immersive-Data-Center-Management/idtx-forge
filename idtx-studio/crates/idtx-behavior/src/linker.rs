@@ -26,6 +26,8 @@ mod curves;
 mod point_instancer;
 #[path = "multiplayer_linker.rs"]
 mod multiplayer;
+#[path = "media_linker.rs"]
+mod media;
 
 /// Upper bound on the arc-cast polyline sample buffer the host will allocate for
 /// a guest `idtx_arc_cast` call. The guest supplies the requested capacity, so it
@@ -40,6 +42,16 @@ pub fn build_linker(
     caps: Capabilities,
 ) -> Result<Linker<HostState>, wasmtime::Error> {
     let mut linker = Linker::new(engine);
+    media::link(&mut linker, caps)?;
+    if caps.physics || caps.scene_query {
+        linker.func_wrap("idtx", "idtx_collider_status", |mut caller: Caller<'_, HostState>, entity: u64, out: u32| -> u32 {
+            if !range_valid(&mut caller, out, 16) { return ErrorCode::InvalidArgument.as_u32(); }
+            match caller.data().collider_status(WireEntity::from_bits(entity)) {
+                Ok(status) => { write_checked(&mut caller, out, bytemuck::bytes_of(&status)); ErrorCode::Ok.as_u32() }
+                Err(error) => error.as_u32(),
+            }
+        })?;
+    }
     if caps.multiplayer || caps.stage_edit { multiplayer::link(&mut linker, caps)?; }
     if caps.scene_query { curves::link(&mut linker)?; }
 

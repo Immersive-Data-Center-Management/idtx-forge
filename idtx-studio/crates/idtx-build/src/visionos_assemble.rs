@@ -156,6 +156,7 @@ void idtx_visionos_frame_complete(VisionosSession *session, uint64_t elapsed_ns)
 void idtx_visionos_session_set_hand(VisionosSession *session, uint32_t side, const IdtxHandPose *pose);
 int32_t idtx_visionos_render_frame(VisionosSession *session, const IdtxFrameInput *frame);
 void idtx_visionos_session_destroy(VisionosSession *session);
+void idtx_visionos_audio_lifecycle(uint32_t reason, bool suspended);
 "
     .to_owned()
 }
@@ -185,6 +186,22 @@ import Metal
 import ARKit
 import simd
 import Foundation
+import AVFAudio
+
+// Notifications publish an atomic lifecycle change. Native audio and project
+// processing progress on their own executors, independently of the compositor.
+final class IdtxAudioLifecycle {{
+    static let shared = IdtxAudioLifecycle()
+    private var observer: NSObjectProtocol?
+    init() {{
+        observer = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) {{ event in
+                guard let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let kind = AVAudioSession.InterruptionType(rawValue: raw) else {{ return }}
+                idtx_visionos_audio_lifecycle(2, kind == .began)
+        }}
+    }}
+}}
 
 // The Rust FFI (idtx_visionos_session_create / _render_frame / _session_destroy)
 // and the IdtxFrameInput / IdtxEyeInput structs come from the imported C header.
@@ -257,6 +274,7 @@ final class IdtxImmersiveRenderer {{
     }}
 
     func start() {{
+        _ = IdtxAudioLifecycle.shared
         idtxDiag("renderer start")
         Task {{
             var providers: [any DataProvider] = [worldTracking]
@@ -321,12 +339,15 @@ final class IdtxImmersiveRenderer {{
         while true {{
             switch layerRenderer.state {{
             case .paused:
+                idtx_visionos_audio_lifecycle(1, true)
                 lastPresentationTime = nil
                 if idtx_visionos_metrics_enabled(), let s = currentSession() {{ idtx_visionos_frame_complete(s, 0) }}
                 layerRenderer.waitUntilRunning()
+                idtx_visionos_audio_lifecycle(1, false)
             case .running:
                 autoreleasepool {{ renderFrame() }}
             case .invalidated:
+                idtx_visionos_audio_lifecycle(1, true)
                 idtxDiag("layer invalidated; tearing down")
                 return
             @unknown default:

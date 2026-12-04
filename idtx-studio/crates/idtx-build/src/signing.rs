@@ -317,11 +317,12 @@ impl<'a> SigningPlan<'a> {
         use std::process::Command;
 
         let bundle = self.bundle.display().to_string();
+        let audio_entitlements = self.bundle.join("Contents/Resources/idtx-audio.entitlements");
         let (identity, entitlements, notary, development) = match self.config {
             SigningConfig::MacOs {
                 identity,
                 notary_profile,
-            } => (identity.as_str(), None, notary_profile.as_deref(), false),
+            } => (identity.as_str(), audio_entitlements.is_file().then_some(audio_entitlements.as_path()), notary_profile.as_deref(), false),
             SigningConfig::VisionOs {
                 identity,
                 entitlements,

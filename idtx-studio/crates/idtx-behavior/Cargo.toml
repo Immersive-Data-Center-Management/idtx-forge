@@ -14,13 +14,14 @@ workspace = true
 [features]
 default = []
 # Aggregate dispatch diagnostics; budget enforcement is always enabled.
-metrics = []
+metrics = ["idtx-media/metrics"]
 # HTTP egress for the `net` capability: pulls `reqwest` + the shared SSRF gate's
 # client. Off by default so the behavior host (incl. cross-compiled Quest /
 # visionOS runtimes) links no HTTP stack unless a build opts in. Without it, a
 # `net`-capability behavior simply fails to link its `idtx_http_request` import
 # (capability-denied), and `HostState` still carries the (always-denied) policy.
-net = ["dep:reqwest", "idtx-net-guard/client"]
+net = ["dep:reqwest", "idtx-net-guard/client", "idtx-media/net"]
+audio = ["idtx-media/native"]
 # Enables the `From<idtx_platform_xr::HmdPose>` conversion for `XrSnapshot`
 # so a session can feed real OpenXR poses into the host. Without it the host
 # is XR-platform-agnostic and `XrSnapshot` is built from raw ABI poses.
@@ -40,6 +41,7 @@ visionos = ["wasmtime/pulley"]
 
 [dependencies]
 idtx-behavior-abi = { workspace = true }
+idtx-media.workspace = true
 # Process-global auth bucket written by the `auth_write` host imports (leaf
 # crate: no USD / wasmtime deps). The OpenExec `auth:` provider reads the same
 # bucket to resolve `Authorization` headers.

@@ -29,6 +29,7 @@ pub use xr_controllers::{XR_CONTROLLERS_FILENAME, parse_xr_controllers};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 pub use idtx_runtime_manifest::RuntimePrototypeConfig;
+pub use idtx_runtime_manifest::AudioConfig;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ pub const PROJECT_MANIFEST_FILENAME: &str = "project.toml";
 /// Errors from loading, saving, or discovering a project.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
+    #[error("invalid audio configuration: {0}")]
+    Audio(String),
     /// The manifest file could not be read.
     #[error("read project manifest {}: {source}", crate::normalize_display_path(.path.as_path()))]
     Io {
@@ -613,6 +616,8 @@ fn levels_equal(a: &Path, b: &Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectManifest {
+    #[serde(default, skip_serializing_if = "AudioConfig::is_empty")]
+    pub audio: AudioConfig,
     /// Schema version; see [`PROJECT_SCHEMA_VERSION`].
     pub version: u32,
     /// Human-readable project name (shown in tabs / the project browser).
@@ -687,6 +692,7 @@ impl Default for ProjectManifest {
     fn default() -> Self {
         Self {
             version: default_version(),
+            audio: AudioConfig::default(),
             name: String::new(),
             default_stage: None,
             start_level: None,
@@ -732,6 +738,7 @@ impl ProjectManifest {
     /// Returns [`ProjectError::Serialize`] if serialization fails (should not
     /// happen for a well-formed manifest).
     pub fn to_toml_string(&self) -> Result<String, ProjectError> {
+        self.audio.validate().map_err(ProjectError::Audio)?;
         self.validate_runtime_prototypes().map_err(ProjectError::InvalidRuntimePrototype)?;
         Ok(toml::to_string_pretty(self)?)
     }
@@ -1038,6 +1045,15 @@ fn patch_manifest_into_doc(raw: &str, m: &ProjectManifest) -> Result<String, Pro
         }
     }
 
+    // `[audio]` uses one shared schema for project, preview and native payload.
+    m.audio.validate().map_err(ProjectError::Audio)?;
+    if m.audio.is_empty() { root.remove("audio"); }
+    else {
+        let text = toml::to_string(&m.audio)?;
+        let parsed = text.parse::<toml_edit::DocumentMut>().map_err(|_| ProjectError::Audio("could not encode audio settings".into()))?;
+        root["audio"] = toml_edit::Item::Table(parsed.as_table().clone());
+    }
+
     // `[behavior.limits]` — omitted entirely when no cap is overridden. Mirrors
     // the serde `skip_serializing_if` so the comment-preserving writer and
     // `to_toml_string` agree.
@@ -1130,6 +1146,7 @@ impl IdtxProject {
         }
         manifest.validate_runtime_prototypes().map_err(ProjectError::InvalidRuntimePrototype)?;
         let manifest_path = root.as_path().join(PROJECT_MANIFEST_FILENAME);
+        manifest.audio.validate().map_err(ProjectError::Audio)?;
         Ok(Self {
             root,
             manifest_path,
@@ -1181,6 +1198,7 @@ impl IdtxProject {
     /// [`ProjectError`] when the directory or manifest cannot be written, or the
     /// manifest cannot be serialized.
     pub fn create(root: impl AsRef<Path>, manifest: ProjectManifest) -> Result<Self, ProjectError> {
+        manifest.audio.validate().map_err(ProjectError::Audio)?;
         manifest.validate_runtime_prototypes().map_err(ProjectError::InvalidRuntimePrototype)?;
         let root = root.as_ref();
         std::fs::create_dir_all(root).map_err(|source| ProjectError::Write {
@@ -1203,6 +1221,7 @@ impl IdtxProject {
     /// Create a new project in a single new child of an existing selected parent.
     /// The child is created exclusively; existing entries are never reused.
     pub fn create_child(parent: &Path, name: &Path, manifest: ProjectManifest) -> Result<Self, ProjectError> {
+        manifest.audio.validate().map_err(ProjectError::Audio)?;
         manifest.validate_runtime_prototypes().map_err(ProjectError::InvalidRuntimePrototype)?;
         let root = std::fs::canonicalize(parent).and_then(ProjectRoot::from_canonical)
             .and_then(|parent| parent.create_child(name))
@@ -1249,6 +1268,7 @@ impl IdtxProject {
     /// # Errors
     /// [`ProjectError`] when the manifest cannot be serialized or written.
     pub fn save(&self) -> Result<(), ProjectError> {
+        self.manifest.audio.validate().map_err(ProjectError::Audio)?;
         self.manifest.validate_runtime_prototypes().map_err(ProjectError::InvalidRuntimePrototype)?;
         let text = match &self.raw_toml {
             Some(raw) => patch_manifest_into_doc(raw, &self.manifest)?,
@@ -1602,6 +1622,22 @@ impl IdtxProject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_settings_survive_comment_preserving_save_and_validate_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("project.toml");
+        std::fs::write(&file, "# retain this project comment\nversion = 1\nname = 'Audio'\n").unwrap();
+        let mut project = IdtxProject::load(&file).unwrap();
+        project.manifest_mut().audio = AudioConfig { input: true, output: true,
+            microphone_purpose: "Local meter".into(), owner_buffers: 4, ..Default::default() };
+        project.save().unwrap();
+        let loaded = IdtxProject::load(&file).unwrap();
+        assert_eq!(loaded.manifest().audio, project.manifest().audio);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("# retain this project comment"));
+        project.manifest_mut().audio.max_outputs = 9;
+        assert!(project.save().is_err());
+    }
 
     #[test]
     fn runtime_prototypes_round_trip_and_save_preserve_unrelated_comments() {

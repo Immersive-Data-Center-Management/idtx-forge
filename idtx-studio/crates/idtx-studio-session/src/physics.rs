@@ -31,8 +31,8 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{Mat4, Vec3};
 use idtx_physics::{
-    classify, decompose, default_density_in_stage_units, resolve_gravity,
-    transform::is_uniform_scale, world_to_local, Axis, BodyDesc, BodyKind, ColliderDesc,
+    classify, default_density_in_stage_units, resolve_gravity,
+    world_to_local, Axis, BodyDesc, BodyKind, ColliderDesc,
     ColliderMass, PhysicsKey, PhysicsShape, PhysicsWorld, SceneParams, UpAxis,
 };
 use idtx_scene::{
@@ -245,6 +245,7 @@ struct BodyEntry {
 pub(crate) struct PhysicsSubsystem {
     world: PhysicsWorld,
     bodies: Vec<BodyEntry>,
+    diagnostics: HashMap<PrimId, idtx_behavior_abi::ColliderStatus>,
 }
 
 impl std::fmt::Debug for PhysicsSubsystem {
@@ -269,6 +270,36 @@ struct Snap {
 }
 
 impl PhysicsSubsystem {
+    pub(crate) fn publish_readiness(&self, hydrator: &mut SceneHydrator) {
+        let obsolete: Vec<_> = hydrator.world().iter_entities().filter(|entity|
+            entity.get::<idtx_behavior::ecs::ColliderReadiness>().is_some()
+                && entity.get::<PrimNode>().is_none_or(|node| !self.diagnostics.contains_key(&node.prim)))
+            .map(|entity| entity.id()).collect();
+        for entity in obsolete { hydrator.world_mut().entity_mut(entity).remove::<idtx_behavior::ecs::ColliderReadiness>(); }
+        for (&prim, &status) in &self.diagnostics {
+            if let Some(entity) = hydrator.entity_for(prim) {
+                hydrator.world_mut().entity_mut(entity).insert(idtx_behavior::ecs::ColliderReadiness(status));
+            }
+        }
+    }
+
+    /// Ignore the solver's own write-back. External transforms, including parent
+    /// transforms, are reconciled before physics can report interaction readiness.
+    pub(crate) fn transformed_colliders(&self, hydrator: &SceneHydrator, changed: PrimId) -> Vec<PrimId> {
+        let Some(entity) = hydrator.entity_for(changed) else { return Vec::new() };
+        let Some(node) = hydrator.world().get::<PrimNode>(entity) else { return Vec::new() };
+        if let Some(body) = self.bodies.iter().find(|b| b.entity == entity)
+            && let Some(actual) = self.world.body_world(body.key)
+            && let Some(authored) = hydrator.world().get::<WorldTransform>(entity)
+            && actual.abs_diff_eq(authored.matrix, 1e-5) { return Vec::new(); }
+        let prefix = format!("{}/", node.path);
+        // Failed colliders have no live body, but must still be dirtied when
+        // their own or a parent's transform is corrected.
+        self.diagnostics.keys().copied().filter(|&prim| {
+            hydrator.entity_for(prim).and_then(|e| hydrator.world().get::<PrimNode>(e))
+                .is_some_and(|n| n.prim == changed || n.path.starts_with(&prefix))
+        }).collect()
+    }
     #[cfg(feature = "physics-metrics")]
     pub(crate) fn metrics(&self) -> idtx_physics::PhysicsMetrics {
         self.world.metrics()
@@ -506,11 +537,12 @@ pub(crate) fn detect_and_build(
     let default_density = default_density_in_stage_units(mpu, 1.0);
 
     // ── 5. Build one body per group. ─────────────────────────────────────────
-    let mut subsystem = previous.unwrap_or_else(|| PhysicsSubsystem { world: PhysicsWorld::new(params), bodies: Vec::new() });
+    let mut subsystem = previous.unwrap_or_else(|| PhysicsSubsystem { world: PhysicsWorld::new(params), bodies: Vec::new(), diagnostics: HashMap::new() });
     subsystem.world.set_gravity(gravity);
     let mut old: HashMap<Entity, BodyEntry> = subsystem.bodies.drain(..).map(|entry| (entry.entity, entry)).collect();
     let mut world = subsystem.world;
     let mut bodies = Vec::new();
+    let mut diagnostics = HashMap::new();
     for body_prim in order {
         let (has_rb, idxs) = &groups[&body_prim];
         let Some(body_entity) = hydrator.entity_for(body_prim) else {
@@ -530,6 +562,7 @@ pub(crate) fn detect_and_build(
             &collider_snaps,
             default_density,
             old_entry,
+            &mut diagnostics,
         ) {
             bodies.push(entry);
         }
@@ -537,7 +570,7 @@ pub(crate) fn detect_and_build(
     for entry in old.into_values() { world.remove_body(entry.key); }
 
     tracing::info!(bodies = bodies.len(), "built runtime physics world from UsdPhysicsScene");
-    Some(PhysicsSubsystem { world, bodies })
+    Some(PhysicsSubsystem { world, bodies, diagnostics })
 }
 
 /// Build (or reuse) one physics body from its resolved collider snapshot. Shared
@@ -560,6 +593,7 @@ fn build_body_entry(
     collider_snaps: &[Snap],
     default_density: f32,
     old_entry: Option<BodyEntry>,
+    diagnostics: &mut HashMap<PrimId, idtx_behavior_abi::ColliderStatus>,
 ) -> Option<BodyEntry> {
     let old_key = old_entry.as_ref().map(|e| e.key);
     let (body_world, body_path, body_animated) = {
@@ -590,7 +624,16 @@ fn build_body_entry(
     // are relative to this so the body's own scale (re-composed into the
     // authored write-back) is not double-applied.
     let body_rigid_inv = {
-        let d = decompose(body_world);
+        let d = match idtx_physics::transform::checked_decompose(body_world) {
+            Ok(d) => d,
+            Err(error) => {
+                for snap in collider_snaps { diagnostics.insert(snap.prim, failed_status(error)); }
+                diagnostics.insert(body_prim, failed_status(error));
+                if let Some(key) = old_key { world.remove_body(key); }
+                tracing::warn!(path = %body_path, ?error, "unsupported collider transform");
+                return None;
+            }
+        };
         Mat4::from_rotation_translation(d.pose.rotation, d.pose.translation).inverse()
     };
 
@@ -598,29 +641,52 @@ fn build_body_entry(
     let mut colliders = Vec::new();
     for snap in collider_snaps {
         let Some((shape, center)) = resolve_shape(service, snap) else {
+            diagnostics.insert(snap.prim, failed_status(idtx_physics::ScaleError::Unsupported));
             tracing::warn!(path = %snap.path, "collider shape could not be resolved; skipped");
             continue;
         };
         // A dynamic body cannot carry a trimesh/plane collider (no mass or
         // inertia — plan §5.4); skip it with a warn rather than mis-simulate.
         if kind == BodyKind::Dynamic && !shape.dynamic_safe() {
+            diagnostics.insert(snap.prim, failed_status(idtx_physics::ScaleError::Unsupported));
             tracing::warn!(path = %snap.path, "dynamic body: non-dynamic-safe collider (trimesh/plane) skipped");
             continue;
         }
 
         // Collider world → body rigid-local: translation + rotation place the
         // collider within the body; its scale is baked into the shape dims.
-        let rel = decompose(body_rigid_inv * snap.world);
+        let rel = match idtx_physics::transform::checked_decompose(body_rigid_inv * snap.world) {
+            Ok(rel) => rel,
+            Err(error) => {
+                diagnostics.insert(snap.prim, failed_status(error));
+                tracing::warn!(path = %snap.path, ?error, "unsupported collider transform");
+                continue;
+            }
+        };
         let (rel_scale, rel_rot, rel_trans) =
             (rel.scale, rel.pose.rotation, rel.pose.translation);
-        if !scale_is_representable(&shape, rel_scale) {
-            tracing::warn!(
-                path = %snap.path,
-                scale = ?rel_scale,
-                "non-uniform scale this collider shape cannot represent; approximating (plan §5.5)"
-            );
+        let shape = match bake_scale(shape, rel_scale) {
+            Ok(shape) => shape,
+            Err(error) => {
+                diagnostics.insert(snap.prim, failed_status(error));
+                tracing::warn!(path = %snap.path, ?error, "unsupported collider scale");
+                continue;
+            }
+        };
+        let tolerance = if let PhysicsShape::ScaledPrimitive { primitive, scale } = &shape {
+            use idtx_physics::scaling::{Primitive, RELATIVE_SURFACE_TOLERANCE, ABSOLUTE_SURFACE_TOLERANCE_METERS};
+            let radius = match primitive { Primitive::Sphere { radius } | Primitive::Capsule { radius, .. }
+                | Primitive::Cylinder { radius, .. } | Primitive::Cone { radius, .. } => *radius };
+            radius * scale.max_element() * service.metadata().meters_per_unit as f32 * RELATIVE_SURFACE_TOLERANCE
+                + ABSOLUTE_SURFACE_TOLERANCE_METERS
+        } else { 0.0 };
+        if shape.to_shared_shape().is_none() {
+            diagnostics.insert(snap.prim, failed_status(idtx_physics::ScaleError::Degenerate));
+            continue;
         }
-        let shape = bake_scale(shape, rel_scale);
+        diagnostics.insert(snap.prim, idtx_behavior_abi::ColliderStatus {
+            state: 2, error: 0, surface_tolerance_meters: tolerance, reserved: 0,
+        });
         // Shape centre is a collider-local offset: scale it, rotate into the
         // body frame, then add the collider's body-local translation.
         let local_center = rel_trans + rel_rot * (center * rel_scale);
@@ -648,6 +714,9 @@ fn build_body_entry(
     }
 
     if colliders.is_empty() {
+        let failure = collider_snaps.iter().filter_map(|snap| diagnostics.get(&snap.prim)).copied()
+            .find(|s| s.state == 3).unwrap_or_else(|| failed_status(idtx_physics::ScaleError::Unsupported));
+        diagnostics.insert(body_prim, failure);
         // The body lost all usable colliders — drop it (and tear down any live
         // engine body), matching the full build's orphaned-old-entry removal.
         if let Some(k) = old_key {
@@ -655,6 +724,12 @@ fn build_body_entry(
         }
         return None;
     }
+    let body_diagnostic = collider_snaps.iter().filter_map(|s| diagnostics.get(&s.prim)).copied()
+        .find(|s| s.state == 3).unwrap_or_else(|| idtx_behavior_abi::ColliderStatus {
+            state: 2, surface_tolerance_meters: collider_snaps.iter().filter_map(|s| diagnostics.get(&s.prim))
+                .map(|s| s.surface_tolerance_meters).fold(0.0, f32::max), ..Default::default()
+        });
+    diagnostics.insert(body_prim, body_diagnostic);
 
     let (linvel, angvel) = if kind == BodyKind::Dynamic {
         (
@@ -704,6 +779,13 @@ fn build_body_entry(
     let mut shape_changed = false;
     if let Some(mut existing) = old_entry {
         if existing.configuration == configuration && existing.colliders == colliders {
+            if existing.kind == BodyKind::Kinematic {
+                // Keep the previous rigid pose so feed_kinematic derives motion
+                // (and a grab release retains its throw velocity).
+                world.set_body_scale(key, idtx_physics::decompose(body_world).scale);
+            } else if world.set_body_pose(key, body_world) {
+                world.wake_dynamic_except(&[key]);
+            }
             // Nothing the solver cares about changed — keep the live body as-is,
             // only refreshing the authored path and source-collider bookkeeping.
             existing.path = body_path;
@@ -715,7 +797,13 @@ fn build_body_entry(
         // Preserve motion through collider/material/topology updates. Explicit
         // authored velocity or kind changes still take effect.
         if existing.configuration.kind == configuration.kind {
-            if let Some(pose) = world.body_world(key) { body.world = pose; }
+            // The hydrated pose carries the new authored scale/rotation. Keeping
+            // the old solver matrix here would undo a scale edit on release.
+            if existing.kind == BodyKind::Kinematic && let Some(previous) = world.body_world(key) {
+                let previous = idtx_physics::decompose(previous);
+                body.world = Mat4::from_scale_rotation_translation(idtx_physics::decompose(body_world).scale,
+                    previous.pose.rotation, previous.pose.translation);
+            }
             if let Some((linear, angular)) = world.body_velocity(key) {
                 if existing.configuration.linvel == configuration.linvel { body.linvel = linear; }
                 if existing.configuration.angvel == configuration.angvel { body.angvel = angular; }
@@ -750,6 +838,8 @@ fn build_body_entry(
             has_rb,
         })
     } else {
+        for snap in collider_snaps { diagnostics.insert(snap.prim, failed_status(idtx_physics::ScaleError::Degenerate)); }
+        diagnostics.insert(body_prim, failed_status(idtx_physics::ScaleError::Degenerate));
         None
     }
 }
@@ -830,6 +920,7 @@ pub(crate) fn reconcile_dirty(
     let default_density = default_density_in_stage_units(mpu, 1.0);
 
     let mut world = subsystem.world;
+    let mut diagnostics = subsystem.diagnostics;
     let mut new_bodies = Vec::with_capacity(subsystem.bodies.len());
     for entry in subsystem.bodies {
         if !dirty_bodies.contains(&entry.entity) {
@@ -858,6 +949,7 @@ pub(crate) fn reconcile_dirty(
             &collider_snaps,
             default_density,
             Some(entry),
+            &mut diagnostics,
         ) {
             new_bodies.push(rebuilt);
         }
@@ -870,102 +962,21 @@ pub(crate) fn reconcile_dirty(
         "reconciled dirty physics bodies (incremental)"
     );
 
-    (PhysicsSubsystem { world, bodies: new_bodies }, false)
+    (PhysicsSubsystem { world, bodies: new_bodies, diagnostics }, false)
 }
 
 /// Bake a prim's per-axis world `scale` into a (possibly already axis-rotated)
 /// unit-scale [`PhysicsShape`].
 ///
-/// A `Cuboid` represents an axis-aligned non-uniform scale **exactly** — the
-/// whole point of this path: a flattened ground cube becomes a thin slab, not a
-/// mean-collapsed cube. `Hull` / `Trimesh` carry explicit object-space geometry,
-/// so each point/vertex is scaled component-wise (exact for any axis-aligned
-/// scale). Radially-symmetric primitives cannot carry a non-uniform scale in a
-/// parry rigid shape, so they take the best per-dimension factor (cross-section
-/// radius from the two axes perpendicular to the long axis, length from the long
-/// axis itself); [`scale_is_representable`] gates the warning when that is only an
-/// approximation. `Plane` is an infinite half-space with no extent — left as-is.
-fn bake_scale(shape: PhysicsShape, scale: Vec3) -> PhysicsShape {
-    let s = scale.abs();
-    match shape {
-        PhysicsShape::Cuboid { half_extents } => PhysicsShape::Cuboid {
-            half_extents: half_extents * s,
-        },
-        PhysicsShape::Sphere { radius } => PhysicsShape::Sphere {
-            radius: radius * uniform_factor(s),
-        },
-        PhysicsShape::Cylinder { radius, half_height, axis } => {
-            let (r, h) = radial_scale(s, axis);
-            PhysicsShape::Cylinder { radius: radius * r, half_height: half_height * h, axis }
-        }
-        PhysicsShape::Cone { radius, half_height, axis } => {
-            let (r, h) = radial_scale(s, axis);
-            PhysicsShape::Cone { radius: radius * r, half_height: half_height * h, axis }
-        }
-        PhysicsShape::Capsule { radius, half_height, axis } => {
-            let (r, h) = radial_scale(s, axis);
-            PhysicsShape::Capsule { radius: radius * r, half_height: half_height * h, axis }
-        }
-        // Object-space geometry: scale every point/vertex component-wise so the
-        // collider matches the scaled visual mesh (exact for any axis-aligned
-        // scale), rather than leaving it at authored unit size.
-        PhysicsShape::Hull { points } => PhysicsShape::Hull {
-            points: points.into_iter().map(|p| p * s).collect(),
-        },
-        PhysicsShape::Trimesh { vertices, indices } => PhysicsShape::Trimesh {
-            vertices: vertices.into_iter().map(|v| v * s).collect(),
-            indices,
-        },
-        PhysicsShape::Plane { .. } => shape,
-    }
+/// Cuboids stay exact; deformed curved primitives use the fidelity-preserving
+/// convex path. Unsupported transforms are diagnosed rather than averaged.
+fn bake_scale(shape: PhysicsShape, scale: Vec3) -> Result<PhysicsShape, idtx_physics::ScaleError> {
+    idtx_physics::scale_shape(shape, scale)
 }
 
-/// The uniform factor for a radially-symmetric shape under `scale` (already
-/// `abs`): the mean of the three axes.
-fn uniform_factor(scale: Vec3) -> f32 {
-    (scale.x + scale.y + scale.z) / 3.0
-}
-
-/// `(cross_section_factor, length_factor)` for a cylinder/cone/capsule under
-/// `scale` (already `abs`): the radius scales by the mean of the two axes
-/// perpendicular to `axis`, the half-height by the `axis` component. Exact when
-/// the cross-section stays circular (the two perpendicular axes are equal).
-fn radial_scale(scale: Vec3, axis: Axis) -> (f32, f32) {
-    match axis {
-        Axis::X => ((scale.y + scale.z) * 0.5, scale.x),
-        Axis::Y => ((scale.x + scale.z) * 0.5, scale.y),
-        Axis::Z => ((scale.x + scale.y) * 0.5, scale.z),
-    }
-}
-
-/// Whether `shape` can carry `scale` with no loss. A cuboid (and the geometry-
-/// carrying `Hull` / `Trimesh` / `Plane`) represents any axis-aligned scale; a
-/// sphere needs a uniform scale; a cylinder/cone/capsule needs its circular
-/// cross-section preserved (the two axes perpendicular to its long axis equal).
-fn scale_is_representable(shape: &PhysicsShape, scale: Vec3) -> bool {
-    let s = scale.abs();
-    match shape {
-        PhysicsShape::Cuboid { .. }
-        | PhysicsShape::Hull { .. }
-        | PhysicsShape::Trimesh { .. }
-        | PhysicsShape::Plane { .. } => true,
-        PhysicsShape::Sphere { .. } => is_uniform_scale(s, 1e-3),
-        PhysicsShape::Cylinder { axis, .. }
-        | PhysicsShape::Cone { axis, .. }
-        | PhysicsShape::Capsule { axis, .. } => cross_section_uniform(s, *axis),
-    }
-}
-
-/// Whether the two axes perpendicular to `axis` are (near-)equal in `scale`
-/// (already `abs`), i.e. a cylinder/cone/capsule keeps a circular cross-section.
-fn cross_section_uniform(scale: Vec3, axis: Axis) -> bool {
-    let (a, b) = match axis {
-        Axis::X => (scale.y, scale.z),
-        Axis::Y => (scale.x, scale.z),
-        Axis::Z => (scale.x, scale.y),
-    };
-    let max = a.max(b);
-    max <= f32::EPSILON || (a - b).abs() / max <= 1e-3
+/// Terminal failure, retained independently of scene-edit receipts.
+fn failed_status(error: idtx_physics::ScaleError) -> idtx_behavior_abi::ColliderStatus {
+    idtx_behavior_abi::ColliderStatus { state: 3, error: error as u32, ..Default::default() }
 }
 
 /// `Some(rigid_body_enabled)` when `prim` carries `UsdPhysicsRigidBodyAPI`, else
@@ -1241,7 +1252,7 @@ mod tests {
         // A flattened ground cube keeps its thin Y extent exactly — the
         // regression target: no collapse to a mean-scaled cube.
         let shape = PhysicsShape::Cuboid { half_extents: Vec3::splat(5.0) };
-        let PhysicsShape::Cuboid { half_extents } = bake_scale(shape, Vec3::new(1.0, 0.01, 1.0))
+        let PhysicsShape::Cuboid { half_extents } = bake_scale(shape, Vec3::new(1.0, 0.01, 1.0)).unwrap()
         else {
             panic!("cuboid stays a cuboid");
         };
@@ -1252,12 +1263,13 @@ mod tests {
     }
 
     #[test]
-    fn bake_scale_sphere_uses_mean() {
-        let s = bake_scale(PhysicsShape::Sphere { radius: 1.0 }, Vec3::new(2.0, 2.0, 2.0));
+    fn bake_scale_sphere_preserves_ellipsoid() {
+        let s = bake_scale(PhysicsShape::Sphere { radius: 1.0 }, Vec3::new(2.0, 2.0, 2.0)).unwrap();
         assert_eq!(s, PhysicsShape::Sphere { radius: 2.0 });
-        // Non-uniform → mean (the shape cannot carry it exactly).
-        let s = bake_scale(PhysicsShape::Sphere { radius: 3.0 }, Vec3::new(1.0, 2.0, 3.0));
-        assert_eq!(s, PhysicsShape::Sphere { radius: 6.0 });
+        let s = bake_scale(PhysicsShape::Sphere { radius: 3.0 }, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        assert!(matches!(s, PhysicsShape::ScaledPrimitive { .. }));
+        let bounds = s.to_shared_shape().unwrap().compute_local_aabb();
+        assert!((bounds.half_extents() - Vec3::new(3.0, 6.0, 9.0)).length() < 1e-4);
     }
 
     #[test]
@@ -1268,7 +1280,7 @@ mod tests {
         let shape = PhysicsShape::Hull {
             points: vec![Vec3::new(1.0, 2.0, 3.0), Vec3::new(-1.0, 0.0, 1.0)],
         };
-        let PhysicsShape::Hull { points } = bake_scale(shape, Vec3::new(2.0, 3.0, 0.5)) else {
+        let PhysicsShape::Hull { points } = bake_scale(shape, Vec3::new(2.0, 3.0, 0.5)).unwrap() else {
             panic!("hull stays a hull");
         };
         assert_eq!(points[0], Vec3::new(2.0, 6.0, 1.5));
@@ -1277,11 +1289,11 @@ mod tests {
 
     #[test]
     fn bake_scale_cylinder_splits_radius_and_length() {
-        // Y-axis cylinder: radius from the X/Z mean, half-height from Y.
+        // Equal radial factors preserve the analytic cylinder.
         let s = bake_scale(
             PhysicsShape::Cylinder { radius: 1.0, half_height: 2.0, axis: Axis::Y },
             Vec3::new(3.0, 4.0, 3.0),
-        );
+        ).unwrap();
         assert_eq!(
             s,
             PhysicsShape::Cylinder { radius: 3.0, half_height: 8.0, axis: Axis::Y }
@@ -1292,15 +1304,15 @@ mod tests {
     fn scale_representability_rules() {
         let cuboid = PhysicsShape::Cuboid { half_extents: Vec3::ONE };
         // A cuboid carries any axis-aligned scale exactly → never warns.
-        assert!(scale_is_representable(&cuboid, Vec3::new(1.0, 0.01, 1.0)));
+        assert!(bake_scale(cuboid, Vec3::new(1.0, 0.01, 1.0)).is_ok());
         // A sphere needs a uniform scale.
         let sphere = PhysicsShape::Sphere { radius: 1.0 };
-        assert!(scale_is_representable(&sphere, Vec3::splat(2.0)));
-        assert!(!scale_is_representable(&sphere, Vec3::new(1.0, 2.0, 1.0)));
+        assert!(bake_scale(sphere.clone(), Vec3::splat(2.0)).is_ok());
+        assert!(bake_scale(sphere, Vec3::new(1.0, 2.0, 1.0)).is_ok());
         // A Y cylinder needs its X/Z cross-section circular; a Y-only stretch is fine.
         let cyl = PhysicsShape::Cylinder { radius: 1.0, half_height: 1.0, axis: Axis::Y };
-        assert!(scale_is_representable(&cyl, Vec3::new(2.0, 5.0, 2.0)));
-        assert!(!scale_is_representable(&cyl, Vec3::new(2.0, 5.0, 3.0)));
+        assert!(bake_scale(cyl.clone(), Vec3::new(2.0, 5.0, 2.0)).is_ok());
+        assert!(bake_scale(cyl, Vec3::new(2.0, 5.0, 3.0)).is_ok());
     }
 
     /// Build a one-body subsystem around a real engine body keyed by `entity`,
@@ -1317,6 +1329,7 @@ mod tests {
         assert!(world.insert_body(key, &body, std::slice::from_ref(&collider)));
         PhysicsSubsystem {
             world,
+            diagnostics: HashMap::new(),
             bodies: vec![BodyEntry {
                 key,
                 path: "/World/Ball".to_owned(),

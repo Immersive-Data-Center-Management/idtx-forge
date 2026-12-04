@@ -522,7 +522,7 @@ pub fn run_visionos_sim_cmd(opts: &RunSimOptions) -> Result<()> {
 
     // 1) Cross-build the simulator-slice runtime WITH the immersive renderer
     //    (CompositorServices + Metal + ARKit + Pulley behaviors).
-    let mut features = vec!["visionos-immersive", "gesture-recognition"];
+    let mut features = vec!["visionos-immersive", "gesture-recognition", "audio"];
     if opts.with_metrics {
         features.push("metrics");
     }

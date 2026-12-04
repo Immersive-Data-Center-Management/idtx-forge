@@ -84,6 +84,7 @@ impl PreviewTemp {
     ) -> io::Result<PathBuf> {
         let mut manifest = base.clone();
         manifest.runtime_prototypes.clear();
+        manifest.audio = Default::default();
         manifest.network = Default::default(); // Project policy is passed via CLI.
         manifest.experience = Default::default(); // Actual preview stage is passed via CLI.
         let cwd = std::env::current_dir()?;
@@ -101,6 +102,7 @@ impl PreviewTemp {
         if let Some(ctx) = ctx {
             let project = idtx_project::IdtxProject::load(ctx.project_root.join("project.toml")).map_err(io::Error::other)?;
             manifest.experience.name = Some(project.name());
+            manifest.audio = project.manifest().audio.clone();
             manifest.runtime_prototypes = idtx_build::prototype_prepare::prepare_runtime_prototypes(
                 &project, ctx.sdk_path.as_deref(), &self.dir.join("runtime_prototypes"),
             ).map_err(io::Error::other)?;

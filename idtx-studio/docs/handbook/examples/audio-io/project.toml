@@ -1,0 +1,6 @@
+version = 1
+name = "Portable audio output"
+default_stage = "stages/generated.usda"
+
+[audio]
+output = true

@@ -2270,6 +2270,9 @@ fn write_info_plist(path: &Path, spec: &BundleSpec, have_icon: bool) -> Result<(
     } else {
         String::new()
     };
+    let audio_entry = if spec.bundles_runtime || spec.package == "idtx-runtime" {
+        "\n    <key>NSMicrophoneUsageDescription</key><string>Capture microphone audio for the experience being previewed.</string>"
+    } else { "" };
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2294,7 +2297,7 @@ fn write_info_plist(path: &Path, spec: &BundleSpec, have_icon: bool) -> Result<(
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
-    <true/>{icon_entry}
+    <true/>{icon_entry}{audio_entry}
 </dict>
 </plist>
 "#,

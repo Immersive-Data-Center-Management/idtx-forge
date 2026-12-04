@@ -409,7 +409,7 @@ pub fn build_visionos_runtime_cmd(opts: &VisionOsRuntimeOptions) -> Result<()> {
     // The immersive feature set, plus `openexec` when requested (pulls the session
     // OpenExec subsystem + the coded `idtx-usd-exec` plugin via the runtime's
     // target-split `openexec` feature).
-    let mut features = vec!["visionos-immersive", "gesture-recognition"];
+    let mut features = vec!["visionos-immersive", "gesture-recognition", "audio"];
     if plan.with_openexec {
         features.push("openexec");
     }

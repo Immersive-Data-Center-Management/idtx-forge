@@ -95,6 +95,8 @@ pub(crate) fn submit(
 /// Called only after a successful normal projection pass. The same completion
 /// guarantee applies to a single-player runtime and an embedded workspace.
 pub(crate) fn complete(session: &mut StudioSession, failure: Option<&str>) {
+    #[cfg(feature = "physics")]
+    if failure.is_none() { session.reconcile_physics(); }
     let pending = session
         .hydrator
         .world_mut()
@@ -102,11 +104,15 @@ pub(crate) fn complete(session: &mut StudioSession, failure: Option<&str>) {
         .unwrap_or_default();
     for (ticket, path, spawn) in pending.0 {
         let entity = session.hydrator.entity_for_path(&path);
+        let collider_failure = entity.and_then(|e| session.hydrator.world().get::<idtx_behavior::ecs::ColliderReadiness>(e))
+            .filter(|s| s.0.state == 3).map(|s| s.0.error);
         let (code, value) = if let Some(reason) = failure {
             (
                 ErrorCode::InvalidArgument,
                 json!({"message":reason,"path":path}),
             )
+        } else if let Some(error) = collider_failure {
+            (ErrorCode::Unsupported, json!({"message":"collider transform is unsupported","collider_error":error,"path":path}))
         } else if spawn && entity.is_none() {
             (
                 ErrorCode::NotFound,

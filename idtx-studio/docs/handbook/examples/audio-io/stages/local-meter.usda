@@ -1,0 +1,17 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Cube "Meter" (prepend apiSchemas = ["IdtxBehaviorAPI"]) {
+        double size = 1
+        string idtx:behavior:name = "local microphone meter"
+        string idtx:behavior:uuid = "audio-meter-v1"
+        token idtx:behavior:kind = "runtime"
+        asset idtx:behavior:source = @../behaviors/local_meter.rs@
+        token[] idtx:behavior:capabilities = ["audio_input", "stage_edit"]
+        string idtx:behavior:context = '{"enabled":true}'
+    }
+}

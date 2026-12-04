@@ -27,6 +27,7 @@ android {
             manifest.srcFile 'AndroidManifest.xml'
             jniLibs.srcDirs = ['jniLibs']
             assets.srcDirs = ['assets']
+            java.srcDirs = ['java']
         }
     }
 

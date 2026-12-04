@@ -10,6 +10,7 @@ publish.workspace = true
 
 [features]
 default = []
+audio = ["idtx-studio-session/audio"]
 # USD authoring surface (session/root-layer writes, transform edits). Required
 # by the XR controller pose channel, which authors the per-frame hand pose onto
 # a session-layer pose Xform. `pcvr` pulls it in so any real-XR build can author.

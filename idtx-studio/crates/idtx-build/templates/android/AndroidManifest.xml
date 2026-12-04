@@ -25,11 +25,12 @@
          network. ACCESS_NETWORK_STATE lets the runtime query connectivity. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    {{AUDIO_PERMISSION}}
 
     <application
         android:label="{{LABEL}}"
         android:allowBackup="false"
-        android:hasCode="false"
+        android:hasCode="{{HAS_CODE}}"
         android:extractNativeLibs="true">
 
         <!-- The Meta OpenXR loader is bundled inside the APK at
@@ -45,7 +46,7 @@
         <meta-data android:name="com.samsung.android.vr.application.mode" android:value="vr_only" />
 
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="{{ACTIVITY}}"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:exported="true"
             android:launchMode="singleTask"

@@ -160,6 +160,7 @@ fn stage_payload(report: &CookReport, dest: &Path, runtime: &RuntimeBinary, targ
         .map_err(|e| CookError::RuntimeMetadata(format!("{}: {e}", runtime.executable.display())))?;
     let mut manifest = idtx_runtime_manifest::RuntimeManifest::load(&report.manifest)
         .map_err(|e| CookError::RuntimeMetadata(e.to_string()))?;
+    manifest.audio.verify_runtime(&metadata.features).map_err(CookError::RuntimeMetadata)?;
     if metadata.target != target.triple {
         return Err(CookError::RuntimeMetadata(format!("runtime targets {}, requested {}", metadata.target, target.triple)));
     }
@@ -421,10 +422,18 @@ impl MacAppPackager {
 
         // Info.plist
         let plist = contents.join("Info.plist");
-        std::fs::write(&plist, self.info.to_plist()).map_err(|source| CookError::Io {
+        let audio = idtx_runtime_manifest::RuntimeManifest::load(&report.manifest)
+            .map_err(|e| CookError::RuntimeMetadata(e.to_string()))?.audio;
+        std::fs::write(&plist, with_microphone_usage(&self.info.to_plist(), &audio)).map_err(|source| CookError::Io {
             path: plist.clone(),
             source,
         })?;
+
+        if audio.enabled() {
+            let input = if audio.input { "<key>com.apple.security.device.audio-input</key><true/>" } else { "" };
+            write_file(&contents.join("Resources/idtx-audio.entitlements"),
+                &format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/>{input}</dict></plist>\n"))?;
+        }
 
         finalize(&app)?;
         crate::publication::stamp(&app, &macos.join(PAYLOAD_MANIFEST))?;
@@ -555,10 +564,18 @@ fn write_android_project(
     label: &str,
     lib_name: &str,
 ) -> Result<(), CookError> {
+    let manifest_path = staging.join("assets/run.toml");
+    let audio = if manifest_path.is_file() {
+        idtx_runtime_manifest::RuntimeManifest::load(&manifest_path)
+            .map_err(|e| CookError::RuntimeMetadata(e.to_string()))?.audio
+    } else { Default::default() };
     let manifest = ANDROID_MANIFEST_TEMPLATE
         .replace("{{PACKAGE}}", package_id)
         .replace("{{LABEL}}", label)
-        .replace("{{LIB_NAME}}", lib_name);
+        .replace("{{LIB_NAME}}", lib_name)
+        .replace("{{AUDIO_PERMISSION}}", if audio.input { "<uses-permission android:name=\"android.permission.RECORD_AUDIO\" />" } else { "" })
+        .replace("{{ACTIVITY}}", if audio.enabled() { "com.idtx.runtime.MediaActivity" } else { "android.app.NativeActivity" })
+        .replace("{{HAS_CODE}}", if audio.enabled() { "true" } else { "false" });
     write_file(&staging.join("AndroidManifest.xml"), &manifest)?;
 
     let build_gradle = ANDROID_BUILD_GRADLE_TEMPLATE.replace("{{PACKAGE}}", package_id);
@@ -566,6 +583,9 @@ fn write_android_project(
 
     let settings = ANDROID_SETTINGS_GRADLE_TEMPLATE.replace("{{LABEL}}", label);
     write_file(&staging.join("settings.gradle"), &settings)?;
+    if audio.enabled() {
+        write_file(&staging.join("java/com/idtx/runtime/MediaActivity.java"), include_str!("../templates/android/MediaActivity.java"))?;
+    }
     Ok(())
 }
 
@@ -1158,13 +1178,14 @@ impl Packager for VisionOsAppPackager {
         let simulator = self.target.triple.contains("-sim");
         std::fs::write(
             &plist,
-            visionos_info_plist_with(&VisionOsPlistOptions {
+            with_microphone_usage(&visionos_info_plist_with(&VisionOsPlistOptions {
                 name: &name,
                 executable: &name,
                 simulator,
                 bundle_id: self.bundle_id.as_deref(),
                 hand_tracking: self.hand_tracking,
-            }),
+            }), &idtx_runtime_manifest::RuntimeManifest::load(&report.manifest)
+                .map_err(|e| CookError::RuntimeMetadata(e.to_string()))?.audio),
         )
         .map_err(|source| CookError::Io {
             path: plist.clone(),
@@ -1270,6 +1291,16 @@ pub fn visionos_info_plist(name: &str, executable: &str, simulator: bool) -> Str
 /// The manifest file name inside a bundle, re-exported for callers verifying a
 /// produced bundle.
 pub const BUNDLE_MANIFEST: &str = PAYLOAD_MANIFEST;
+
+/// Add purpose text to the top-level plist dictionary, with XML escaping.
+/// Output-only packages contain neither microphone usage text nor permissions.
+#[must_use]
+pub fn with_microphone_usage(plist: &str, audio: &idtx_runtime_manifest::AudioConfig) -> String {
+    if !audio.input { return plist.to_owned(); }
+    let text = audio.microphone_purpose.replace('&', "&amp;").replace('<', "&lt;")
+        .replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
+    plist.replacen("<dict>", &format!("<dict>\n\t<key>NSMicrophoneUsageDescription</key><string>{text}</string>"), 1)
+}
 
 /// Which [`Packager`] shape a target triple wants.
 ///
@@ -1443,6 +1474,39 @@ mod tests {
             content_hash: "deadbeef".to_string(),
             abi_version: 2,
         }
+    }
+
+    #[test]
+    fn audio_metadata_is_opt_in_and_missing_native_support_blocks_packaging() {
+        use idtx_runtime_manifest::{AudioConfig, RuntimeManifest};
+        let root = scratch("audio-metadata");
+        let report = fake_payload(&root.join("payload"));
+        let audio = AudioConfig { input: true, output: true, microphone_purpose: "Meter <local> & private".into(), ..Default::default() };
+        let manifest = RuntimeManifest::default().with_audio(audio.clone());
+        fs::write(&report.manifest, manifest.to_toml_string()).unwrap();
+        let binary = root.join("runtime.exe");
+        fs::write(&binary, b"MZ").unwrap();
+        append_build_metadata(&binary, "x86_64-pc-windows-msvc"); // Deliberately old, without audio.
+        let package = DesktopFolderPackager::new(CookTarget::desktop("x86_64-pc-windows-msvc"), RuntimeBinary::new(&binary), root.join("out"));
+        assert!(matches!(package.package(&report), Err(CookError::RuntimeMetadata(_))));
+        let plist = with_microphone_usage("<plist><dict></dict></plist>", &audio);
+        assert!(plist.contains("Meter &lt;local&gt; &amp; private"));
+        let staging = root.join("android");
+        fs::create_dir_all(staging.join("assets")).unwrap();
+        fs::write(staging.join("assets/run.toml"), manifest.to_toml_string()).unwrap();
+        write_android_project(&staging, "com.idtx.audio", "Audio", ANDROID_RUNTIME_LIB_NAME).unwrap();
+        let xml = fs::read_to_string(staging.join("AndroidManifest.xml")).unwrap();
+        assert!(xml.contains("android.permission.RECORD_AUDIO"));
+        assert!(xml.contains("com.idtx.runtime.MediaActivity"));
+        assert!(xml.contains("android:hasCode=\"true\""));
+        assert!(staging.join("java/com/idtx/runtime/MediaActivity.java").is_file());
+
+        let output_only = AudioConfig { output: true, ..Default::default() };
+        fs::write(staging.join("assets/run.toml"), RuntimeManifest::default().with_audio(output_only.clone()).to_toml_string()).unwrap();
+        write_android_project(&staging, "com.idtx.audio", "Audio", ANDROID_RUNTIME_LIB_NAME).unwrap();
+        assert!(!fs::read_to_string(staging.join("AndroidManifest.xml")).unwrap().contains("android.permission.RECORD_AUDIO"));
+        assert!(!with_microphone_usage("<dict></dict>", &output_only).contains("NSMicrophoneUsageDescription"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

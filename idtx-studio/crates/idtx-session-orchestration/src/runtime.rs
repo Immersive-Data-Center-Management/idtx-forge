@@ -51,6 +51,7 @@ pub struct BundleContext {
     pub state: idtx_behavior::ExperienceState,
     pub runtime_prototypes: Vec<(String, PathBuf, String)>,
     pub behavior_limits: Option<Limits>,
+    pub audio: idtx_runtime_manifest::AudioConfig,
 }
 
 impl BundleContext {
@@ -61,6 +62,7 @@ impl BundleContext {
             state: idtx_behavior::ExperienceState::default(),
             runtime_prototypes: Vec::new(),
             behavior_limits: None,
+            audio: Default::default(),
         }
     }
 
@@ -76,6 +78,11 @@ impl BundleContext {
     #[must_use]
     pub fn with_behavior_limits(mut self, limits: Limits) -> Self {
         self.behavior_limits = Some(limits);
+        self
+    }
+
+    pub fn with_audio(mut self, audio: idtx_runtime_manifest::AudioConfig) -> Self {
+        self.audio = audio;
         self
     }
 
@@ -138,6 +145,12 @@ impl BundleContext {
             session.set_experience_state(self.state.clone());
         }
         session.set_behavior_limits(self.behavior_limits.unwrap_or_else(Limits::runtime));
+        session.configure_audio(self.audio.input, self.audio.output, idtx_behavior::MediaLimits {
+            inputs: if self.audio.max_inputs == 0 { 4 } else { self.audio.max_inputs },
+            outputs: if self.audio.max_outputs == 0 { 8 } else { self.audio.max_outputs },
+            owner_buffers: if self.audio.owner_buffers == 0 { 8 } else { self.audio.owner_buffers },
+            ..Default::default()
+        });
         session.set_behavior_input_map(self.load_input_map(session.source_path()));
         if let Some(camera) = session.local_player_camera_path() {
             session.use_scene_camera(camera);

@@ -104,6 +104,8 @@ const LIFECYCLE_HOOKS: &[&str] = &[
     "on_stage_event",
     "on_input",
     "on_input_capture",
+    "on_audio",
+    "on_media",
 ];
 
 /// The `#[behavior(kind = "...")]` attribute macro.

@@ -30,12 +30,15 @@ path = "src/main.rs"
 # runtime binary is always built with the authoring feature). The root-vs-session
 # split of authored content is decided/implemented later. Physics is on too so
 # the shipped player simulates any stage carrying a `UsdPhysicsScene`.
-default = ["authoring", "physics"]
+default = ["authoring", "physics", "audio", "media-v1"]
+media-v1 = []
+audio = ["media-v1", "idtx-runtime-core/audio", "idtx-studio-session?/audio", "idtx-behavior?/audio"]
 # USD authoring surface, forwarded to the runtime core (and on to the session).
 authoring = ["idtx-runtime-core/authoring"]
 # Runtime rigid-body physics simulation (UsdPhysics → Rapier), forwarded to the
 # runtime core. In `default` so the packaged desktop/XR player always simulates.
-physics = ["idtx-runtime-core/physics"]
+physics = ["idtx-runtime-core/physics", "collider-fidelity-v1"]
+collider-fidelity-v1 = []
 # Physics step/body-count metrics behind a flag.
 physics-metrics = ["physics", "idtx-runtime-core/physics-metrics"]
 # Runtime OpenExec dataflow (REST/compute-node values → session layer). Off by
@@ -133,6 +136,7 @@ visionos-immersive = [
     "dep:glam",
     "idtx-studio-session/visionos",
     "idtx-studio-session/physics",
+    "collider-fidelity-v1",
     # The immersive runtime calls `apply_bundle_network_policy` unconditionally
     # (deny-by-default `set_exec_network_policy`, gated on the session's `remote`)
     # and already pulls the HTTP resolver + `idtx-remote` below, so enable the

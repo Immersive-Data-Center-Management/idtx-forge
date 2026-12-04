@@ -268,6 +268,20 @@ impl DispatchBudget {
         self.fuel += slice.fuel;
     }
 
+    /// Audio notifications borrow a tiny allowance from the existing total, not
+    /// the Runtime's 20 ms hook allowance. All media imports are separately metered.
+    pub fn audio_slice(&mut self, duration: Duration) -> Self {
+        let elapsed = self.started.elapsed();
+        let slice = Self { started: self.started,
+            duration: elapsed + duration.min(self.duration.saturating_sub(elapsed)),
+            hooks: self.hooks.min(2), visits: self.visits.min(16), fuel: self.fuel.min(4_000),
+            #[cfg(feature = "metrics")]
+            limits: self.limits,
+        };
+        self.hooks -= slice.hooks; self.visits -= slice.visits; self.fuel -= slice.fuel;
+        slice
+    }
+
     pub fn visit(&mut self) -> bool {
         if self.exhausted() { return false; }
         self.visits -= 1;

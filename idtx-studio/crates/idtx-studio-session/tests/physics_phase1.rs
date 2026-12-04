@@ -79,6 +79,70 @@ fn open_path(path: &std::path::Path) -> StudioSession {
 
 const DT: f32 = 1.0 / 60.0;
 
+#[test]
+#[ignore = "requires OpenUSD link + headless GPU"]
+fn non_uniform_primitive_reconciles_scale_release_and_invalid_transform_diagnostics() {
+    use glam::{Mat4, Quat, Vec3};
+    // USD shares root layers by identifier across stages. Author this fixture on
+    // its own layer so the new sphere cannot enter another test's physics world.
+    let scratch = support::scratch_dir("non-uniform-primitives");
+    let stage = scratch.path().join("scene.usda");
+    std::fs::copy(fixture("box_fall_plane.usda"), &stage).unwrap();
+    let mut session = open_path(&stage);
+    let path = "/World/Ellipsoid";
+    session.define_prim(path, "Sphere").unwrap();
+    session.apply_api_schema(path, "PhysicsCollisionAPI").unwrap();
+    session.apply_api_schema(path, "PhysicsRigidBodyAPI").unwrap();
+    let original = Mat4::from_scale_rotation_translation(Vec3::new(2.0, 3.0, 4.0), Quat::IDENTITY, Vec3::new(3.0, 10.0, 0.0));
+    session.author_matrix_transform(path, original.to_cols_array().map(f64::from)).unwrap();
+    session.tick().unwrap();
+    session.tick_physics(0.0, false).unwrap();
+    let status = |session: &StudioSession| session.world().iter_entities()
+        .find(|e| e.get::<idtx_scene::PrimNode>().is_some_and(|p| p.path == path))
+        .and_then(|e| e.get::<idtx_behavior::ecs::ColliderReadiness>().map(|s| s.0)).unwrap();
+    assert_eq!(status(&session).state, 2);
+    assert!(status(&session).surface_tolerance_meters > 0.0);
+    assert!(session.set_physics_body_simulated_for_test(path, false));
+    let scale = Vec3::new(4.0, 1.5, 2.0);
+    guest_edit(&mut session, path, idtx_behavior::SessionEditOp::SetTransform(
+        idtx_behavior::abi::Xform::from_trs(Vec3::new(3.0, 10.0, 0.0), Quat::from_rotation_y(0.4), scale)));
+    session.tick_physics(DT, false).unwrap();
+    assert_eq!(status(&session).state, 2);
+    assert!(!session.set_physics_body_simulated_for_test(path, false), "shape rebuild must preserve suspension");
+    assert!(session.set_physics_body_simulated_for_test(path, true));
+    session.tick_physics(DT, false).unwrap();
+    let actual = Mat4::from_cols_array_2d(&session.get_world_transform(path).unwrap()).to_scale_rotation_translation().0;
+    assert!(actual.abs_diff_eq(scale, 1e-4), "solver write-back restored the old scale: {actual:?}");
+    let body_count = session.physics_body_counts_for_test().unwrap().0;
+    let reflected = Mat4::from_scale_rotation_translation(Vec3::new(-1.0, 2.0, 3.0), Quat::IDENTITY, Vec3::ZERO);
+    guest_edit(&mut session, path, idtx_behavior::SessionEditOp::SetTransform(
+        idtx_behavior::abi::Xform::from_trs(Vec3::ZERO, Quat::IDENTITY, Vec3::new(-1.0, 2.0, 3.0))));
+    session.tick_physics(0.0, false).unwrap();
+    assert_eq!((status(&session).state, status(&session).error), (3, 3));
+    assert!(Mat4::from_cols_array_2d(&session.get_world_transform(path).unwrap()).abs_diff_eq(reflected, 1e-4));
+    assert_eq!(session.physics_body_counts_for_test().unwrap().0, body_count - 1);
+    guest_edit(&mut session, path, idtx_behavior::SessionEditOp::SetTransform(
+        idtx_behavior::abi::Xform::from_trs(Vec3::new(3.0, 10.0, 0.0), Quat::IDENTITY, scale)));
+    session.tick_physics(0.0, false).unwrap();
+    assert_eq!(status(&session).state, 2, "correcting an invalid transform must restore the collider");
+    assert_eq!(session.physics_body_counts_for_test().unwrap().0, body_count);
+    guest_edit(&mut session, "/World", idtx_behavior::SessionEditOp::SetTransform(
+        idtx_behavior::abi::Xform::from_trs(Vec3::ZERO, Quat::IDENTITY, Vec3::new(-1.0, 1.0, 1.0))));
+    session.tick_physics(0.0, false).unwrap();
+    assert_eq!((status(&session).state, status(&session).error), (3, 3));
+    guest_edit(&mut session, "/World", idtx_behavior::SessionEditOp::SetTransform(
+        idtx_behavior::abi::Xform::from_trs(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)));
+    session.tick_physics(0.0, false).unwrap();
+    assert_eq!(status(&session).state, 2, "correcting a parent must restore rejected descendant colliders");
+    assert_eq!(session.physics_body_counts_for_test().unwrap().0, body_count);
+    session.remove_api_schema(path, "PhysicsCollisionAPI").unwrap();
+    session.tick().unwrap();
+    session.tick_physics(0.0, false).unwrap();
+    let entity = session.world().iter_entities().find(|e|
+        e.get::<idtx_scene::PrimNode>().is_some_and(|p| p.path == path)).unwrap();
+    assert!(entity.get::<idtx_behavior::ecs::ColliderReadiness>().is_none(), "removed collision API retained stale readiness");
+}
+
 fn guest_edit(session: &mut StudioSession, path: &str, op: idtx_behavior::SessionEditOp) {
     let entity = session.world().iter_entities().find(|entity|
         entity.get::<idtx_scene::PrimNode>().is_some_and(|node| node.path == path)).unwrap().id();

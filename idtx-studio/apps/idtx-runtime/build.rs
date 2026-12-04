@@ -36,6 +36,14 @@ fn main() {
     usd_runtime::stage_usd_runtime();
     usd_runtime::bake_http_resolver_rpath();
     link_standalone_usd_extensions();
+    // A CLI/development preview executable also needs an Apple usage string.
+    // A cooked .app supplies the project's purpose in its enclosing Info.plist.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && std::env::var_os("CARGO_FEATURE_AUDIO").is_some() {
+        let plist = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("audio-preview.plist");
+        std::fs::write(&plist, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.sap.apeirora.idtx.runtime-preview</string><key>NSMicrophoneUsageDescription</key><string>Capture microphone audio for the experience being previewed.</string></dict></plist>").expect("write preview audio metadata");
+        println!("cargo:rustc-link-arg-bin=idtx-runtime=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
+    }
 }
 
 /// Emit `DT_NEEDED` link directives for every configured standalone USD extension.

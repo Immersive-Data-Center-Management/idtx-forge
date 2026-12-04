@@ -1,0 +1,17 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Cube "Audio" (prepend apiSchemas = ["IdtxBehaviorAPI"]) {
+        double size = 0.5
+        string idtx:behavior:name = "generated audio"
+        string idtx:behavior:uuid = "audio-generated-v1"
+        token idtx:behavior:kind = "runtime"
+        asset idtx:behavior:source = @../behaviors/generated.rs@
+        token[] idtx:behavior:capabilities = ["audio_output"]
+        string idtx:behavior:context = '{"enabled":true}'
+    }
+}

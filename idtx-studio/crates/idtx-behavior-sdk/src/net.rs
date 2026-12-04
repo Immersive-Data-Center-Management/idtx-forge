@@ -70,6 +70,28 @@ use crate::abi::ErrorCode;
 use crate::ctx::Ctx;
 use crate::result::{check, BehaviorError, Result};
 
+/// Buffer-backed HTTP ticket. Acceptance, transport completion and playback are
+/// independent. Poll on the isolated media worker for sustained/binary traffic.
+/// Response bodies own one explicit ByteBuffer reference, retained until release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BufferedRequest(pub u64);
+impl BufferedRequest {
+    pub fn send(method: &str, url: &str, content_type: &str, body: crate::abi::media::BufferRange) -> Result<Self> {
+        use crate::media_imports as ffi;
+        let mut id = 0;
+        ffi::check(unsafe { ffi::idtx_http_buffer_request(method.as_ptr(), ffi::length(method.len())?,
+            url.as_ptr(), ffi::length(url.len())?, content_type.as_ptr(), ffi::length(content_type.len())?, &body, &mut id) })?;
+        Ok(Self(id))
+    }
+    pub fn poll(self) -> Result<crate::abi::media::BufferedHttpResult> {
+        let mut out = crate::abi::media::BufferedHttpResult::default();
+        crate::media_imports::check(unsafe { crate::media_imports::idtx_http_buffer_result(self.0, &mut out) })?;
+        Ok(out)
+    }
+    pub fn cancel(self) -> Result<()> { crate::media_imports::check(unsafe { crate::media_imports::idtx_http_buffer_cancel(self.0, 0) }) }
+    pub fn release(self) -> Result<()> { crate::media_imports::check(unsafe { crate::media_imports::idtx_http_buffer_cancel(self.0, 1) }) }
+}
+
 /// Content-type sent by [`post_json`] / [`post_json_async`].
 const JSON_CONTENT_TYPE: &str = "application/json";
 

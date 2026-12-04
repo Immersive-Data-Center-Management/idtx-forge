@@ -99,7 +99,7 @@ impl Drop for PreviewProcess {
 }
 
 /// Locate the `idtx-runtime` binary next to the running editor executable.
-fn runtime_binary_path() -> std::io::Result<PathBuf> {
+pub(crate) fn runtime_binary_path() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "editor exe has no parent dir")

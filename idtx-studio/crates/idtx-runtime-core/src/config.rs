@@ -98,6 +98,7 @@ pub struct RunConfig {
     ///
     /// [`exec_allowed_hosts`]: RunConfig::exec_allowed_hosts
     pub exec_allow_network: bool,
+    pub audio: idtx_runtime_manifest::AudioConfig,
     /// Allowlist of REST datasource endpoint host patterns (exact or `*.domain`
     /// wildcards). An endpoint whose host matches none is blocked — listing is
     /// mandatory, so an empty list means no REST polling even when
@@ -227,6 +228,7 @@ impl RunConfig {
             experience_state: idtx_behavior::ExperienceState::default(),
             fullscreen: false,
             exec_allow_network: false,
+            audio: Default::default(),
             exec_allowed_hosts: Vec::new(),
             private_hosts: Vec::new(),
             auth_origins: Vec::new(),

@@ -824,6 +824,8 @@ impl MultiplayerService {
 }
 
 fn settle_edits(session: &mut StudioSession, edits: &mut Vec<ReadyEdit>) {
+    #[cfg(feature = "physics")]
+    if edits.iter().any(|edit| !edit.wait_projection) { session.reconcile_physics(); }
     let mut index = 0;
     while index < edits.len() {
         if edits[index].wait_projection {
@@ -833,6 +835,13 @@ fn settle_edits(session: &mut StudioSession, edits: &mut Vec<ReadyEdit>) {
         }
         let edit = edits.swap_remove(index);
         if !session.behaviors.has_pending_multiplayer(edit.ticket) {
+            continue;
+        }
+        if let Some(entity) = session.hydrator.entity_for_path(&edit.path)
+            && let Some(status) = session.hydrator.world().get::<idtx_behavior::ecs::ColliderReadiness>(entity)
+            && status.0.state == 3 {
+            let error = status.0.error;
+            finish(session, edit.ticket, Err(format!("collider reconciliation failed ({error}): {}", edit.path)));
             continue;
         }
         if edit.spawn {
