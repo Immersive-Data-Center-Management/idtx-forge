@@ -100,11 +100,11 @@ impl PreviewTemp {
             }
         }
         if let Some(ctx) = ctx {
-            let project = idtx_project::IdtxProject::load(ctx.project_root.join("project.toml")).map_err(io::Error::other)?;
+            let project = &ctx.project;
             manifest.experience.name = Some(project.name());
             manifest.audio = project.manifest().audio.clone();
             manifest.runtime_prototypes = idtx_build::prototype_prepare::prepare_runtime_prototypes(
-                &project, ctx.sdk_path.as_deref(), &self.dir.join("runtime_prototypes"),
+                project, ctx.sdk_path.as_deref(), &self.dir.join("runtime_prototypes"),
             ).map_err(io::Error::other)?;
         }
         let path = self.dir.join("run.toml");
@@ -128,10 +128,12 @@ impl Drop for PreviewTemp {
 /// prims whose `.wasm` has not been built yet (or is stale). [`build_assembly`]
 /// compiles those sources into `<project_root>/behaviors` and links the modules
 /// into a temp overlay used as the world sublayer — the source stage is never
-/// mutated. `sdk_path` is the staged guest-ABI SDK sysroot, or `None`.
+/// mutated. The open project snapshot also supplies the preview's configuration;
+/// reloading `<project_root>/project.toml` could select a different manifest.
+/// `sdk_path` is the staged guest-ABI SDK sysroot, or `None`.
 #[derive(Debug, Clone)]
 pub struct BehaviorPrepareCtx {
-    pub project_root: PathBuf,
+    pub project: idtx_project::IdtxProject,
     pub sdk_path: Option<PathBuf>,
 }
 
@@ -479,7 +481,7 @@ fn apply_behavior_overlay(
         return Ok((world_path.to_path_buf(), None));
     };
     let prepared =
-        crate::behavior_prepare::prepare(world_path, &ctx.project_root, ctx.sdk_path.as_deref())
+        crate::behavior_prepare::prepare(world_path, ctx.project.root(), ctx.sdk_path.as_deref())
             .map_err(io::Error::other)?;
     if prepared.is_empty() {
         eprintln!("[preview] No behavior prepared.");
@@ -761,7 +763,7 @@ fn source_project_root(
     behavior_ctx: Option<&BehaviorPrepareCtx>,
 ) -> Option<PathBuf> {
     if let Some(ctx) = behavior_ctx {
-        return Some(ctx.project_root.clone());
+        return Some(ctx.project.root().to_owned());
     }
     let start = source.parent()?;
     let mut dir = Some(start);
@@ -814,6 +816,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_manifest_preserves_the_open_projects_audio_settings() {
+        let root = tempfile::tempdir().unwrap();
+        // The audio samples offer several manifests in one directory. Opening
+        // the input sample must not substitute the output-only default project.
+        std::fs::write(root.path().join("project.toml"), include_str!(
+            "../../../docs/handbook/examples/audio-io/project.toml"
+        )).unwrap();
+        let selected = root.path().join("project-local.toml");
+        std::fs::write(&selected, include_str!(
+            "../../../docs/handbook/examples/audio-io/project-local.toml"
+        )).unwrap();
+        let project = idtx_project::IdtxProject::load(&selected).unwrap();
+        let ctx = BehaviorPrepareCtx { project: project.clone(), sdk_path: None };
+        let guard = PreviewTemp {
+            dir: make_temp_dir(Some(root.path())).unwrap(),
+            world_temp: None,
+            _behavior_overlay: None,
+        };
+        let mut base = RuntimeManifest::default();
+        base.audio.output = true;
+        let path = guard.prepare_template_manifest(&base, Some(&ctx)).unwrap();
+        let preview = RuntimeManifest::load(&path).unwrap();
+        assert_eq!(preview.audio, project.manifest().audio);
+        assert_eq!(preview.experience.name.as_deref(), Some("Local microphone meter"));
+
+        let path = guard.prepare_template_manifest(&base, None).unwrap();
+        assert!(RuntimeManifest::load(&path).unwrap().audio.is_empty(),
+            "loose-stage previews must not inherit another project's audio settings");
+    }
+
+    #[test]
     fn preview_template_manifest_prepares_uninstantiated_assets_for_the_guard_lifetime() {
         let root = scratch_dir("preview-templates");
         std::fs::create_dir_all(root.join("assets")).unwrap();
@@ -823,7 +856,7 @@ mod tests {
             asset: "assets/panel.usda".into(), prim: "/Panel".into(),
         });
         let project = idtx_project::IdtxProject::create(&root, project_manifest).unwrap();
-        let ctx = BehaviorPrepareCtx { project_root: project.root().to_owned(), sdk_path: None };
+        let ctx = BehaviorPrepareCtx { project: project.clone(), sdk_path: None };
         let dir = make_temp_dir(Some(&root)).unwrap();
         let guard = PreviewTemp { dir: dir.clone(), world_temp: None, _behavior_overlay: None };
         let manifest_path = guard.prepare_template_manifest(&RuntimeManifest::default(), Some(&ctx)).unwrap();
@@ -835,6 +868,7 @@ mod tests {
         assert_eq!(template.prim, "/Panel");
         drop(guard);
         assert!(!dir.exists());
+        drop(ctx);
         drop(project); // Release the confined directory handle before Windows cleanup.
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -895,7 +929,7 @@ mod tests {
     }
 
     /// An open project's root takes precedence over the source walk: the input
-    /// map is read from `behavior_ctx.project_root`, even when the world source
+    /// map is read from `behavior_ctx.project.root()`, even when the world source
     /// sits elsewhere.
     #[test]
     fn resolve_input_map_prefers_behavior_ctx_root() {
@@ -906,13 +940,16 @@ mod tests {
         std::fs::write(&world, "#usda 1.0\n").unwrap();
 
         let ctx = BehaviorPrepareCtx {
-            project_root: project.clone(),
+            project: idtx_project::IdtxProject::create(
+                &project, idtx_project::ProjectManifest::new("Input map"),
+            ).unwrap(),
             sdk_path: None,
         };
         let resolved =
             resolve_project_input_map(&world, Some(&ctx)).expect("ctx input map resolved");
         assert_eq!(resolved, project.join("input_map.toml"));
 
+        drop(ctx);
         std::fs::remove_dir_all(&project).ok();
         std::fs::remove_dir_all(&elsewhere).ok();
     }

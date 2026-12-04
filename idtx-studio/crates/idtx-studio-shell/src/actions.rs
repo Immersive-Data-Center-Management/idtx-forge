@@ -2016,16 +2016,16 @@ impl ApplicationState {
         #[cfg(not(feature = "pcvr"))]
         let controller_device: Option<String> = None;
 
-        // Behavior compile context: the open project's root (where `behaviors/`
-        // lives) and the staged guest-ABI SDK. Only present in authoring builds
-        // with a project open; the preview compiles any authored
+        // Preview context: the open project's settings and root (where
+        // `behaviors/` lives), plus the staged guest-ABI SDK. Only present in
+        // authoring builds with a project open; the preview compiles any authored
         // `idtx:behavior:source` into a linked overlay before launch.
         #[cfg(feature = "authoring")]
         let behavior_ctx =
             self.active_project
                 .as_ref()
                 .map(|project| preview_assembly::BehaviorPrepareCtx {
-                    project_root: project.root().to_path_buf(),
+                    project: project.clone(),
                     sdk_path: crate::behavior_tools::discover_sdk_path(),
                 });
         #[cfg(not(feature = "authoring"))]

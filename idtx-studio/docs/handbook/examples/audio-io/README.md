@@ -15,6 +15,11 @@ use **Preview in Runtime** or cook for Windows, macOS, Quest or visionOS.
   both network allowlists. A WSS deployment uses the same client with a trusted
   certificate and `wss://` URL.
 
+Microphone preview requires `input = true` and a `microphone_purpose` in the open
+project's `[audio]` settings, in addition to native Runtime audio support. These
+can be set in **Project → Settings → Audio**. Preview uses the open project's
+settings; opening a different USD stage keeps those same project settings.
+
 The relay's binary schema (mono 16 kHz f32 little-endian PCM) is **sample code**.
 The Runtime does not interpret it. Text/binary fragmentation, retained HTTP
 bodies, policy rejection and cancellation have independent integration fixtures
